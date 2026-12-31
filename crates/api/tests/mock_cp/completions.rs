@@ -261,6 +261,9 @@ async fn provider_overload_is_429_and_records_no_usage() {
     let stack = Stack::start().await;
     let (key, _) = stack.tenant("overload").await;
     stack
+        .pool
+        .set_retry_initial_delay(std::time::Duration::from_millis(1));
+    stack
         .provider
         .set_error_override(Some(CompletionError::HttpError {
             status_code: 503,

@@ -267,10 +267,16 @@ async fn the_runtime_configuration_fixture_is_the_served_document() {
 /// A document the production type cannot decode is not servable by the mock (a refused one
 /// goes through `serve_refused`), so a drifted fixture fails where it is written.
 #[tokio::test]
-#[should_panic(expected = "cannot decode")]
 async fn the_mock_does_not_serve_a_runtime_configuration_the_production_type_cannot_decode() {
     let cp = MockCp::start().await;
-    cp.runtime_config.serve(json!({"version": 2}));
+    let refusal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        cp.runtime_config.serve(json!({"version": 2}))
+    }))
+    .expect_err("the mock refuses to serve it");
+    let message = refusal
+        .downcast_ref::<String>()
+        .expect("a formatted panic message");
+    assert!(message.contains("cannot decode"), "{message}");
 }
 
 /// The SNS delivery of a published record to a queue, as the queue receives it with raw
@@ -361,6 +367,7 @@ async fn loop_until_spilled(stack: &Stack) -> Vec<String> {
         if !spilled.is_empty() {
             return spilled;
         }
+        // sleep: poll interval of a bounded wait.
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     panic!("the refused record did not reach the spill queue");

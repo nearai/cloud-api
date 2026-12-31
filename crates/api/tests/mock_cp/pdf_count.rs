@@ -366,6 +366,7 @@ async fn a_count_over_the_bound_in_flight_is_a_503_to_retry_at_once() {
     }));
     let over = async {
         while upstream.counts().len() < BOUND {
+            // sleep: poll interval of a timeout-bounded wait.
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         let key = crate::cp::key("pdfover");

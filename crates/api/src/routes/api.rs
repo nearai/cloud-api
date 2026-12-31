@@ -20,4 +20,9 @@ pub struct AppState {
     pub ohttp_attestation: Option<OhttpAttestation>,
     /// HTTP client used exclusively for OHTTP loopback requests to self.
     pub http_client: reqwest::Client,
+    /// How long a route that records usage before its response waits for the record.
+    pub usage_recording_limit: std::time::Duration,
 }
+
+/// The default of [`AppState::usage_recording_limit`].
+pub const USAGE_RECORDING_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);

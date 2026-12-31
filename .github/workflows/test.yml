@@ -134,6 +134,9 @@ jobs:
     - name: Zero-retention logging guard
       run: python3 scripts/check_zdr_logging.py
 
+    - name: Test rules guard
+      run: python3 scripts/check_test_rules.py
+
   # Every test target except the e2e binary, which has its own job below. Targets are not
   # listed, so a new tests/*.rs file runs without a workflow change. None needs an external
   # service; live-backend tests are #[ignore].

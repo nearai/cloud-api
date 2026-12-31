@@ -426,7 +426,6 @@ fn read_optional_non_empty_file_env(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serial_test::serial;
     use std::ffi::OsString;
 
     #[test]
@@ -502,7 +501,6 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn otlp_config_without_instance_file_preserves_existing_defaults() {
         let _env = TelemetryEnvGuard::new();
         std::env::remove_var("TELEMETRY_SERVICE_INSTANCE_ID_FILE");
@@ -517,7 +515,6 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn otlp_config_reads_and_trims_configured_instance_file() {
         let _env = TelemetryEnvGuard::new();
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -530,7 +527,6 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn otlp_config_rejects_missing_configured_instance_file() {
         let _env = TelemetryEnvGuard::new();
         let dir = tempfile::tempdir().unwrap();
@@ -544,7 +540,6 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn otlp_config_rejects_whitespace_only_configured_instance_file() {
         let _env = TelemetryEnvGuard::new();
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -558,7 +553,6 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn otlp_config_env_guard_restores_values_after_panic() {
         let original = [
             std::env::var_os("TELEMETRY_SERVICE_INSTANCE_ID_FILE"),
@@ -593,7 +587,6 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn otlp_traces_default_to_disabled_with_one_percent_sampling() {
         let _env = TelemetryEnvGuard::new();
         clear_trace_env();
@@ -605,7 +598,6 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn otlp_traces_accept_valid_values() {
         let _env = TelemetryEnvGuard::new();
         clear_trace_env();
@@ -631,7 +623,6 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn otlp_traces_reject_invalid_enabled_value() {
         let _env = TelemetryEnvGuard::new();
         clear_trace_env();
@@ -643,7 +634,6 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn otlp_traces_reject_invalid_sample_ratio() {
         let _env = TelemetryEnvGuard::new();
         clear_trace_env();
@@ -655,7 +645,6 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn otel_sdk_disabled_overrides_traces_enabled() {
         let _env = TelemetryEnvGuard::new();
         clear_trace_env();
@@ -668,7 +657,6 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn legacy_session_affinity_key_is_required_and_read_from_file_or_env() {
         let file_key = AuthConfig::LEGACY_SESSION_AFFINITY_KEY_FILE;
         let env_key = AuthConfig::LEGACY_SESSION_AFFINITY_KEY;
@@ -724,7 +712,6 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn attested_3p_keys_are_read_from_env() {
         let vars = [
             "CHUTES_API_KEY",
@@ -757,7 +744,6 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn native_anthropic_messages_flag_is_hard_off_by_default() {
         let previous = std::env::var_os("ENABLE_ANTHROPIC_MESSAGES");
         std::env::remove_var("ENABLE_ANTHROPIC_MESSAGES");
@@ -845,7 +831,6 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn native_anthropic_beta_denylist_is_trimmed_and_deduplicated() {
         let previous = std::env::var_os("ANTHROPIC_DENIED_BETAS");
         std::env::set_var(
@@ -865,7 +850,6 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn retired_anthropic_beta_allowlist_no_longer_gates_tokens() {
         let previous_allowed = std::env::var_os("ANTHROPIC_ALLOWED_BETAS");
         let previous_denied = std::env::var_os("ANTHROPIC_DENIED_BETAS");

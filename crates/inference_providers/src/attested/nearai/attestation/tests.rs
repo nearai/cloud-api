@@ -360,7 +360,7 @@ async fn attestation_collection_deadline_includes_discovery_and_reports() {
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_json(json!({ "healthy": 1 }))
-                .set_delay(Duration::from_millis(600)),
+                .set_delay(Duration::from_millis(300)),
         )
         .mount(&server)
         .await;
@@ -368,15 +368,15 @@ async fn attestation_collection_deadline_includes_discovery_and_reports() {
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_json(json!({ "intel_quote": "report" }))
-                .set_delay(Duration::from_millis(600)),
+                .set_delay(Duration::from_millis(300)),
         )
         .mount(&server)
         .await;
     let (mut provider, client, parts) = harness(&server);
+    // Each answer fits the deadline on its own; the two together do not.
     Arc::get_mut(&mut provider.fleet)
         .unwrap()
-        .config
-        .control_timeout_seconds = 1;
+        .collection_timeout_override = Some(Duration::from_millis(450));
     let result = provider
         .fleet
         .collect_indexed_reports(&parts, &client, &client, &query(None), None)
@@ -531,13 +531,13 @@ async fn ephemeral_public_collection_with_only_legacy_reports_returns_provider_u
 
 #[tokio::test]
 async fn ephemeral_public_collection_preserves_success_at_deadline_in_both_orders() {
-    for slow_index in [0, 1] {
+    futures_util::future::join_all([0, 1].map(|slow_index| async move {
         let server = MockServer::start().await;
         count_mock(&server, 2).await;
 
         for index in 0..2 {
             let delay = if index == slow_index {
-                Duration::from_secs(3)
+                Duration::from_secs(30)
             } else {
                 Duration::from_millis(20)
             };
@@ -562,19 +562,21 @@ async fn ephemeral_public_collection_preserves_success_at_deadline_in_both_order
         }
 
         let (mut provider, client, parts) = harness(&server);
-        Arc::get_mut(&mut provider.fleet)
-            .unwrap()
-            .config
-            .control_timeout_seconds = 1;
+        // A grace past the deadline, so only the deadline can end the wait.
+        let fleet = Arc::get_mut(&mut provider.fleet).unwrap();
+        fleet.public_collection_grace = Duration::from_secs(30);
+        fleet.collection_timeout_override = Some(Duration::from_secs(1));
         let query =
             ReportQuery::ephemeral("test/model".into(), "ed25519".into(), "aa".repeat(32), None);
 
+        let started = std::time::Instant::now();
         let reports = provider
             .fleet
             .collect_indexed_reports(&parts, &client, &client, &query, None)
             .await
             .unwrap();
 
+        assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(reports.len(), 1);
         assert_eq!(
             reports[0]["intel_quote"],
@@ -582,7 +584,8 @@ async fn ephemeral_public_collection_preserves_success_at_deadline_in_both_order
         );
         // The deadline prevents confirming membership, so do not cache indices.
         assert!(provider.fleet.ephemeral_routes.read().unwrap().is_empty());
-    }
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -597,8 +600,7 @@ async fn ephemeral_public_collection_without_success_returns_collection_error() 
     let (mut provider, client, parts) = harness(&server);
     Arc::get_mut(&mut provider.fleet)
         .unwrap()
-        .config
-        .control_timeout_seconds = 1;
+        .collection_timeout_override = Some(Duration::from_millis(500));
     let query =
         ReportQuery::ephemeral("test/model".into(), "ed25519".into(), "aa".repeat(32), None);
 
@@ -607,12 +609,15 @@ async fn ephemeral_public_collection_without_success_returns_collection_error() 
         .collect_indexed_reports(&parts, &client, &client, &query, None)
         .await;
 
-    assert!(matches!(result, Err(AttestationError::FetchError(_))));
+    assert!(
+        matches!(&result, Err(AttestationError::FetchError(m)) if m.contains("timed out")),
+        "{result:?}"
+    );
 }
 
 #[tokio::test]
 async fn ephemeral_public_collection_returns_healthy_reports_after_short_grace() {
-    for slow_index in [0, 1] {
+    futures_util::future::join_all([0, 1].map(|slow_index| async move {
         let server = MockServer::start().await;
         count_mock(&server, 2).await;
 
@@ -643,10 +648,10 @@ async fn ephemeral_public_collection_returns_healthy_reports_after_short_grace()
         }
 
         let (mut provider, client, parts) = harness(&server);
-        Arc::get_mut(&mut provider.fleet)
-            .unwrap()
-            .config
-            .control_timeout_seconds = 300;
+        let fleet = Arc::get_mut(&mut provider.fleet).unwrap();
+        fleet.config.control_timeout_seconds = 300;
+        assert_eq!(fleet.public_collection_grace, Duration::from_secs(2));
+        fleet.public_collection_grace = Duration::from_millis(100);
         let query =
             ReportQuery::ephemeral("test/model".into(), "ed25519".into(), "aa".repeat(32), None);
 
@@ -657,7 +662,8 @@ async fn ephemeral_public_collection_returns_healthy_reports_after_short_grace()
             .await
             .unwrap();
 
-        assert!(started.elapsed() < Duration::from_secs(3));
+        // Under the production grace (2 s) this would not return in time.
+        assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(reports.len(), 1);
         assert_eq!(
             reports[0]["intel_quote"],
@@ -665,5 +671,6 @@ async fn ephemeral_public_collection_returns_healthy_reports_after_short_grace()
         );
         // The deadline prevents confirming membership, so do not cache indices.
         assert!(provider.fleet.ephemeral_routes.read().unwrap().is_empty());
-    }
+    }))
+    .await;
 }

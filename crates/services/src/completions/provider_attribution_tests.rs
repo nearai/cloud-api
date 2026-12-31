@@ -3,7 +3,6 @@ use crate::metrics::capturing::CapturingMetricsService;
 use crate::models::ModelWithPricing;
 use crate::test_utils::MockAttestationService;
 use std::sync::Arc;
-use std::time::Duration;
 
 pub(super) struct StaticModelsRepository {
     pub(super) model: ModelWithPricing,
@@ -160,7 +159,7 @@ async fn drain_stream(service: &CompletionServiceImpl, model_name: &str, header:
         .expect("the stream should start");
     let _ = stream.collect::<Vec<_>>().await;
     // The usage write and its metrics run after the stream is dropped.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    crate::detached::join().await;
 }
 
 /// How many streams the metrics say were billed an estimate.

@@ -2899,6 +2899,7 @@ mod tests {
     async fn background_usage_write_survives_wait_timeout() {
         let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
         let write = async move {
+            // sleep: the write has to outlast the wait below.
             tokio::time::sleep(Duration::from_millis(80)).await;
             let _ = finished_tx.send(());
             Ok(())
@@ -3368,7 +3369,7 @@ mod tests {
         assert!(stream.next().await.is_some());
         assert!(stream.next().await.is_some());
         drop(stream);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        crate::detached::join().await;
 
         let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
@@ -3438,7 +3439,7 @@ mod tests {
         let _ = stream.by_ref().collect::<Vec<_>>().await;
         assert_eq!(stream.observed_chunk_count, 2);
         drop(stream);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        crate::detached::join().await;
 
         let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
@@ -3483,7 +3484,7 @@ mod tests {
         ]);
         attach(&mut stream, &installed);
         let _ = stream.collect::<Vec<_>>().await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        crate::detached::join().await;
 
         let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
@@ -3504,7 +3505,7 @@ mod tests {
         attach(&mut stream, &installed);
         assert!(stream.next().await.is_some());
         drop(stream);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        crate::detached::join().await;
 
         let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
@@ -3537,7 +3538,7 @@ mod tests {
             assert!(stream.next().await.is_some(), "{name}");
             assert!(stream.next().await.unwrap().is_err(), "{name}");
             drop(stream);
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            crate::detached::join().await;
 
             let requests = installed.usage_records();
             assert_eq!(requests.len(), 1, "{name}");
@@ -3559,7 +3560,7 @@ mod tests {
         stream.usage_estimate_incomplete_streams = false;
         assert!(stream.next().await.is_some());
         drop(stream);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        crate::detached::join().await;
         // Only the output estimate is switched off: the input the provider took is billed.
         let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
@@ -3574,7 +3575,7 @@ mod tests {
         attach(&mut stream, &installed);
         assert!(stream.next().await.is_some());
         drop(stream);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        crate::detached::join().await;
 
         let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
@@ -3594,7 +3595,7 @@ mod tests {
         stream.metrics_service = metrics_service.clone();
         assert!(stream.next().await.is_some());
         drop(stream);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        crate::detached::join().await;
 
         let metrics = metrics_service.get_metrics();
         assert!(metrics.iter().any(|metric| {
@@ -3639,7 +3640,7 @@ mod tests {
         attach(&mut stream, &installed);
         stream.metrics_service = metrics_service.clone();
         let _ = stream.collect::<Vec<_>>().await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        crate::detached::join().await;
 
         let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
@@ -3666,7 +3667,7 @@ mod tests {
             terminal_test_stream(vec![Ok(usage_test_chunk(Some("hello"), None, None, None))]);
         attach(&mut stream, &installed);
         let _ = stream.collect::<Vec<_>>().await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        crate::detached::join().await;
 
         let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
@@ -3699,7 +3700,7 @@ mod tests {
         attach(&mut stream, &installed);
         assert!(stream.next().await.is_some());
         drop(stream);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        crate::detached::join().await;
 
         let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
@@ -3832,7 +3833,7 @@ mod tests {
         let mut stream = terminal_test_stream(vec![]);
         attach(&mut stream, &installed);
         let _ = stream.collect::<Vec<_>>().await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        crate::detached::join().await;
         // Nothing was billed: the request closes without a charge.
         assert!(installed
             .usage_records()
@@ -3871,7 +3872,7 @@ mod tests {
         assert!(stream.next().await.is_some());
         assert!(stream.next().await.is_some());
         drop(stream);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        crate::detached::join().await;
 
         let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
@@ -3916,7 +3917,7 @@ mod tests {
         stream.metrics_service = metrics_service.clone();
         let _ = stream.by_ref().collect::<Vec<_>>().await;
         drop(stream);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        crate::detached::join().await;
 
         let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
@@ -3949,7 +3950,7 @@ mod tests {
         assert!(stream.next().await.is_some());
         assert!(stream.next().await.is_some());
         drop(stream);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        crate::detached::join().await;
 
         let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);
@@ -3994,6 +3995,7 @@ mod tests {
 
             tokio::time::timeout(Duration::from_secs(2), async {
                 while installed.usage_records().is_empty() {
+                    // sleep: poll interval of a timeout-bounded wait.
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
@@ -4251,8 +4253,7 @@ mod tests {
         assert!(intercept_stream.next().await.is_none());
         drop(intercept_stream);
 
-        // Wait for async usage recording in Drop to complete
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        crate::detached::join().await;
 
         // Verify metrics
         let metrics = metrics_service.get_metrics();
@@ -4417,8 +4418,7 @@ mod tests {
             caller_credential: None,
         };
         let _ = intercept_stream.collect::<Vec<_>>().await;
-        // Wait for the fire-and-forget usage/metrics task spawned in Drop to finish.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        crate::detached::join().await;
         let metrics = metrics_service.get_metrics();
 
         let cached = metrics
@@ -4581,8 +4581,7 @@ mod tests {
         // Consume the stream
         let _ = intercept_stream.collect::<Vec<_>>().await;
 
-        // Wait for async usage recording in Drop to complete
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        crate::detached::join().await;
 
         // Verify usage was recorded with latency metrics
         let requests = installed.usage_records();
@@ -4716,7 +4715,7 @@ mod tests {
         };
 
         let _ = intercept_stream.collect::<Vec<_>>().await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        crate::detached::join().await;
 
         let requests = installed.usage_records();
         assert_eq!(requests.len(), 1);

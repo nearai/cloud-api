@@ -313,6 +313,7 @@ mod tests {
             checks.check("sk-outage").await.unwrap().status,
             StatusCode::OK
         );
+        // sleep: the verdict has to expire; its TTL is measured on the real clock.
         tokio::time::sleep(Duration::from_millis(150)).await;
         // Expired and unreachable: no verdict, so the route answers 503.
         assert!(checks.check("sk-outage").await.is_err());
@@ -339,7 +340,13 @@ mod tests {
             let checks = checks.clone();
             async move { checks.check("sk-first").await }
         });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while server.received_requests().await.unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the first call reached the platform");
         // A second key while the first call holds the only permit.
         assert!(matches!(
             checks.check("sk-second").await,

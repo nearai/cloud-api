@@ -241,6 +241,7 @@ pub async fn image_generations(
                     "Image generation",
                     usage_ticket,
                     &model.model_name,
+                    app_state.usage_recording_limit,
                 )
                 .await;
 
@@ -273,6 +274,7 @@ pub async fn image_generations(
                 "Image generation",
                 usage_ticket,
                 &model.model_name,
+                app_state.usage_recording_limit,
             )
             .await
             {
@@ -767,6 +769,7 @@ pub async fn image_edits(
                 "Image edit",
                 usage_ticket,
                 &model.model_name,
+                app_state.usage_recording_limit,
             )
             .await
             {
@@ -841,6 +844,7 @@ async fn sign_and_record_usage(
     operation_label: &'static str,
     usage_ticket: services::usage_sink::UsageTicket,
     model_name: &str,
+    limit: std::time::Duration,
 ) -> Result<bool, Response> {
     let model_name = model_name.to_string();
     let work = async move {
@@ -848,7 +852,8 @@ async fn sign_and_record_usage(
             store_provider_signature_before_response(attestation_service, owner, id, operation)
                 .await;
 
-        record_usage_before_response(request, operation_label, usage_ticket, &model_name).await?;
+        record_usage_before_response(request, operation_label, usage_ticket, &model_name, limit)
+            .await?;
         Ok(stored)
     };
     let work = services::caller_credential::with_carried(

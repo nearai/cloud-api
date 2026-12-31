@@ -589,6 +589,7 @@ mod tests {
             catalog.get_all_active_models().await.unwrap()[0].context_length,
             200
         );
+        // sleep: the TTL has to expire; it is measured on the real clock.
         tokio::time::sleep(Duration::from_millis(40)).await;
         let stale = catalog.get_all_active_models().await.unwrap();
         assert_eq!(stale[0].context_length, 200);
@@ -655,6 +656,7 @@ mod tests {
             assert_eq!(attested[0].model_name, "3p");
         };
         check().await;
+        // sleep: the TTL has to expire; it is measured on the real clock.
         tokio::time::sleep(Duration::from_millis(40)).await;
         check().await;
     }
@@ -794,10 +796,12 @@ mod tests {
             .unwrap()
             .is_some_and(|model| model.is_listed));
         // Expired, within the bound: the last good lookup is served.
+        // sleep: the entry has to age past its TTL, inside the stale bound (real clock).
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert!(catalog.get_model_by_name("m").await.unwrap().is_some());
         // Past the bound since the fetch: the authorization path errors rather
         // than trusting a stale is_listed.
+        // sleep: the entry has to age past the stale bound (real clock).
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert!(catalog.get_model_by_name("m").await.is_err());
     }
@@ -860,9 +864,11 @@ mod tests {
         );
         assert!(catalog.get_model_by_name("m").await.unwrap().is_some());
         // Stale and inside the usable window: served.
+        // sleep: the entry has to age past its TTL, inside the stale bound (real clock).
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(catalog.get_model_by_name("m").await.unwrap().is_some());
         // Past the usable window: an error, so the outer cache never holds it.
+        // sleep: the entry has to age past the stale bound (real clock).
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(catalog.get_model_by_name("m").await.is_err());
     }

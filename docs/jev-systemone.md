@@ -286,8 +286,8 @@ affinity, and stopping retries after invalid responses or ambiguous timeouts.
 No live TypeSafe or OpenRouter call is needed:
 
 ```sh
-cargo test -p inference_providers systemone --locked
-cargo test -p api --lib systemone --locked
+cargo nextest run -p inference_providers systemone --locked
+cargo nextest run -p api --lib systemone --locked
 ```
 
 These tests do not assert real hardware attestation.

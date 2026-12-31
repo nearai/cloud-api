@@ -154,6 +154,7 @@ mod tests {
                 let (memo, sources) = (memo.clone(), sources.clone());
                 std::thread::spawn(move || {
                     memo.get_or_build(source_versions(&sources), || {
+                        // sleep: a slow render, so that the threads overlap.
                         std::thread::sleep(std::time::Duration::from_millis(50));
                         render_pins_view(&sources)
                     })

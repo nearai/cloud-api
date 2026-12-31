@@ -663,6 +663,7 @@ mod tests {
                 initial_attempts,
                 initial_pause: Duration::from_millis(10),
                 not_ready_retry: Duration::from_millis(50),
+                poll_interval_override: None,
             },
         }
     }

@@ -694,6 +694,7 @@ mod tests {
     ) {
         let result = backend_model_metadata_with_timeout(
             async {
+                // sleep: the metadata call has to outlast the deadline under test.
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 HashMap::from([(
                     "test/model".to_string(),
@@ -1102,6 +1103,7 @@ mod tests {
                 .is_none()
         );
         repository.grant(organization, unlisted_id);
+        // sleep: the negative entry has to expire (real clock).
         tokio::time::sleep(Duration::from_millis(150)).await;
         // No invalidation: this is how another instance learns of the grant.
         assert!(

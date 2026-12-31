@@ -326,7 +326,7 @@ mod tests {
 
     /// Run with `--run-ignored only`: median cost of one router verification.
     #[test]
-    #[ignore]
+    #[ignore = "needs an explicit run: a timing measurement, not a check"]
     fn verify_release_cost() {
         let b = atc();
         let mut times: Vec<_> = (0..20)

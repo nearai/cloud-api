@@ -857,6 +857,8 @@ pub struct InferenceProviderPool {
     provider_mappings: Arc<RwLock<ProviderMappings>>,
     /// Configuration for external providers (API keys, timeouts, etc.)
     external_configs: ExternalProvidersConfig,
+    /// Replaces both initial retry backoffs when set; unset in production.
+    retry_initial_delay: std::sync::OnceLock<Duration>,
     /// Round-robin index for each model.
     /// Uses std::sync::RwLock because operations are instant HashMap lookups/inserts.
     load_balancer_index: Arc<std::sync::RwLock<HashMap<String, usize>>>,
@@ -923,6 +925,9 @@ pub struct InferenceProviderPool {
     attested_3p_disabled: Arc<arc_swap::ArcSwap<inference_providers::DisabledSources>>,
 }
 
+/// Budget of the pinned fast-path probe, from sending it to the end of its body.
+const PINNED_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Backend verifier that creates verified reqwest clients by connecting to a backend,
 /// fetching its attestation report, and verifying the TDX quote + GPU evidence.
 /// Used by `nearai::Provider` for lazy bucket client creation.
@@ -975,7 +980,10 @@ impl inference_providers::BackendVerifier for PoolBackendVerifier {
         };
         let pinned_count = pinned_snapshot.pinned_count();
         if pinned_count > 0 {
-            match self.try_pinned_fast_path(base_url, pinned_snapshot).await {
+            match self
+                .try_pinned_fast_path(base_url, pinned_snapshot, PINNED_PROBE_TIMEOUT)
+                .await
+            {
                 Ok(verified) => {
                     tracing::debug!(
                         pinned_count,
@@ -1203,6 +1211,7 @@ impl PoolBackendVerifier {
         &self,
         base_url: &str,
         pinned_snapshot: FingerprintState,
+        probe_timeout: Duration,
     ) -> Result<inference_providers::VerifiedBackendClient, String> {
         let client_state = Arc::new(std::sync::RwLock::new(pinned_snapshot));
         let client = self
@@ -1220,7 +1229,7 @@ impl PoolBackendVerifier {
             request = request.header("Authorization", format!("Bearer {key}"));
         }
         // Wrap the entire probe — request send, status check, and body drain —
-        // in a single 5-second timeout. A single budget is simpler and more
+        // in a single timeout (`PINNED_PROBE_TIMEOUT`). A single budget is simpler and more
         // correct than two separate timeouts: any stall anywhere in the probe
         // should abort and fall through to the slow path within 5 s total.
         //
@@ -1228,7 +1237,7 @@ impl PoolBackendVerifier {
         // connection pool for the subsequent inference request. /v1/models
         // returns a tiny static payload (~1 KB) so this completes instantly
         // in practice.
-        let supports_verbatim_request = tokio::time::timeout(Duration::from_secs(5), async {
+        let supports_verbatim_request = tokio::time::timeout(probe_timeout, async {
             let response = request
                 .send()
                 .await
@@ -1276,6 +1285,7 @@ impl InferenceProviderPool {
             api_key,
             provider_mappings: Arc::new(RwLock::new(ProviderMappings::new())),
             external_configs,
+            retry_initial_delay: std::sync::OnceLock::new(),
             load_balancer_index: Arc::new(std::sync::RwLock::new(HashMap::new())),
             chat_id_mapping: Arc::new(RwLock::new(HashMap::new())),
             unsigned_embeddings: moka::future::Cache::builder()
@@ -1321,6 +1331,12 @@ impl InferenceProviderPool {
             .into_iter()
             .filter(|p| !disabled.contains(p.provider_source()))
             .collect()
+    }
+
+    /// Shorten the retry backoff, so that tests can reach the retries without waiting for
+    /// them. A second call is a no-op.
+    pub fn set_retry_initial_delay(&self, delay: Duration) {
+        let _ = self.retry_initial_delay.set(delay);
     }
 
     /// Attach a metrics sink for tiered-routing/fallback visibility. Set once
@@ -3909,11 +3925,16 @@ impl InferenceProviderPool {
                 &last_error,
                 Some(CompletionError::HttpError { status_code, .. }) if *status_code == 429
             );
+            let initial = self.retry_initial_delay.get().copied();
             let delay = if is_rate_limit {
-                let exp = RATE_LIMIT_INITIAL_DELAY.saturating_mul(1 << (retry_count - 1).min(3));
+                let exp = initial
+                    .unwrap_or(RATE_LIMIT_INITIAL_DELAY)
+                    .saturating_mul(1 << (retry_count - 1).min(3));
                 exp.min(RATE_LIMIT_MAX_DELAY)
             } else {
-                let exp = CONNECTION_INITIAL_DELAY.saturating_mul(1 << (retry_count - 1).min(3));
+                let exp = initial
+                    .unwrap_or(CONNECTION_INITIAL_DELAY)
+                    .saturating_mul(1 << (retry_count - 1).min(3));
                 exp.min(CONNECTION_MAX_DELAY)
             };
             let reason = if is_rate_limit {
@@ -11278,7 +11299,7 @@ mod tests {
         let verifier = make_verifier(pinned_state(&["aa", "bb"]));
         let base_url = format!("http://{}", server.addr);
         let result = verifier
-            .try_pinned_fast_path(&base_url, pinned_state(&["aa", "bb"]))
+            .try_pinned_fast_path(&base_url, pinned_state(&["aa", "bb"]), PINNED_PROBE_TIMEOUT)
             .await;
         assert!(result.is_ok(), "expected Ok, got {result:?}");
         assert_eq!(server.models_hits.load(AtomicOrdering::SeqCst), 1);
@@ -11291,7 +11312,7 @@ mod tests {
         let verifier = make_verifier(pinned_state(&["aa"]));
         let base_url = format!("http://{}", server.addr);
         let result = verifier
-            .try_pinned_fast_path(&base_url, pinned_state(&["aa"]))
+            .try_pinned_fast_path(&base_url, pinned_state(&["aa"]), PINNED_PROBE_TIMEOUT)
             .await;
         let err = result.expect_err("expected Err on HTTP 503");
         assert!(
@@ -11340,17 +11361,18 @@ mod tests {
         drop(client);
     }
 
-    /// Probe must time out within ~5 s when the backend accepts the
-    /// connection but never replies, and the error message must surface
-    /// the timeout reason so the fallback debug log is informative.
+    /// A backend that accepts the connection but never replies ends the probe at its
+    /// budget, and the error message must surface the timeout reason so the fallback debug
+    /// log is informative.
     #[tokio::test]
     async fn fast_path_returns_err_on_timeout() {
+        assert_eq!(PINNED_PROBE_TIMEOUT, Duration::from_secs(5));
         let server = start_fast_path_server(ModelsBehavior::Hang).await;
         let verifier = make_verifier(pinned_state(&["aa"]));
         let base_url = format!("http://{}", server.addr);
         let start = std::time::Instant::now();
         let result = verifier
-            .try_pinned_fast_path(&base_url, pinned_state(&["aa"]))
+            .try_pinned_fast_path(&base_url, pinned_state(&["aa"]), Duration::from_millis(500))
             .await;
         let elapsed = start.elapsed();
         let err = result.expect_err("expected Err on hanging probe");
@@ -11358,11 +11380,9 @@ mod tests {
             err.contains("timed out"),
             "err should mention timeout, got: {err}"
         );
-        // The probe budget is 5 s. Allow scheduler jitter but make sure
-        // we're not waiting on a longer timeout by mistake.
         assert!(
-            elapsed < Duration::from_secs(7),
-            "probe should give up within ~5s, took {elapsed:?}"
+            elapsed < Duration::from_secs(4),
+            "probe should give up at its budget, took {elapsed:?}"
         );
         assert_eq!(server.models_hits.load(AtomicOrdering::SeqCst), 1);
     }
@@ -11641,7 +11661,7 @@ mod tests {
     /// When the NEAR primary AND the Chutes fallback both fail with a retryable
     /// 5xx, the error must SURFACE to the client — the pool must not invent a
     /// false success once every provider is exhausted.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn all_providers_5xx_surfaces_error() {
         use inference_providers::mock::MockProvider;
         use inference_providers::{CompletionError, ProviderTier};
@@ -11827,7 +11847,7 @@ mod tests {
     }
 
     /// A negative request priority must not change the order in which providers are tried.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn request_priority_does_not_change_provider_order() {
         use inference_providers::mock::MockProvider;
         use inference_providers::{CompletionError, ProviderTier};
@@ -12072,7 +12092,7 @@ mod tests {
     /// the request is genuinely servable once the larger one drains — not a
     /// misleading "maximum context length" client error that would stop the
     /// caller from retrying.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn context_400_fall_through_does_not_clobber_retryable_error() {
         use inference_providers::mock::MockProvider;
         use inference_providers::{CompletionError, ProviderTier};
@@ -13170,7 +13190,7 @@ mod tests {
         backend.verify().await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn provider_attempts_metric_records_all_failed_retries() {
         use crate::metrics::capturing::{CapturingMetricsService, MetricValue};
         use crate::metrics::consts::{METRIC_PROVIDER_ATTEMPTS, METRIC_PROVIDER_REQUESTS};
@@ -13587,7 +13607,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn provider_requests_metric_not_emitted_when_all_providers_fail() {
         use crate::metrics::capturing::CapturingMetricsService;
         use crate::metrics::consts::METRIC_PROVIDER_REQUESTS;
@@ -14120,7 +14140,7 @@ mod tests {
         assert_eq!(p2.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_pre_v4_non_chat_preserves_provider_fallback_on_404() {
         use inference_providers::mock::MockProvider;
 
@@ -14261,7 +14281,7 @@ mod tests {
         assert_eq!(p1.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_pre_v4_rerank_and_score_all_providers_failed_returns_generation_error() {
         let model = "legacy-all-failed-model".to_string();
         let make_pool = || {
@@ -14337,7 +14357,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_v4_native_endpoints_preserve_typed_e2ee_replay_and_prior_retry_error() {
         let model = "v4-replay-native-model".to_string();
         let v4_extra = || {

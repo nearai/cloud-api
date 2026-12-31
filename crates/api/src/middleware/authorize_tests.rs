@@ -61,7 +61,7 @@ fn full_answer(extra: serde_json::Value) -> String {
         "valid": true,
         "organization_id": ORG, "workspace_id": WORKSPACE, "api_key_id": KEY,
         "spend_limit": null, "concurrent_limit": null, "allowed_models": null,
-        "fallback_enabled": true, "request_priority": 0,
+        "request_priority": 0,
         "created_by_user_id": "44444444-4444-4444-8444-444444444444",
         "api_key_active": true, "workspace_active": true, "organization_active": true,
         "long_context_disabled_models": [], "long_context_disabled_all": false,
@@ -87,7 +87,7 @@ async fn the_identity_answer_becomes_the_request_identity_and_settings() {
         &server,
         ResponseTemplate::new(200).set_body_string(full_answer(serde_json::json!({
             "spend_limit": 900, "concurrent_limit": 4, "allowed_models": ["m1"],
-            "fallback_enabled": false, "request_priority": 3,
+            "request_priority": 3,
             "long_context_disabled_models": ["x"]
         }))),
     )

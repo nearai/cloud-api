@@ -3398,8 +3398,15 @@ mod tests {
             ("<thi", "<thi", ""),
             ("<think></think>answer", "answer", ""),
         ] {
-            let got = joined(&run_think_stream(&[input]).await);
+            let seen = run_think_stream(&[input]).await;
+            let got = joined(&seen);
             assert_eq!(got, (content.to_string(), reasoning.to_string()), "{input}");
+            // An empty block sets no `reasoning_content` at all, not an empty one.
+            assert_eq!(
+                seen.iter().any(|(_, r)| r.is_some()),
+                !reasoning.is_empty(),
+                "{input}"
+            );
         }
     }
 
@@ -3465,6 +3472,15 @@ mod tests {
                     native_event(json!({"reasoning_content": "thoughts", "content": "hi"})),
                 ],
                 "  hi",
+                "thoughts",
+            ),
+            (
+                "literal tag after native reasoning",
+                vec![
+                    native_event(json!({"reasoning_content": "thoughts", "content": ""})),
+                    content_chunk_event("<think>x</think>"),
+                ],
+                "<think>x</think>",
                 "thoughts",
             ),
         ] {

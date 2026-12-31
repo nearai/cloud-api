@@ -8002,7 +8002,6 @@ mod tests {
         struct Cycle<'a> {
             name: &'a str,
             observed: &'a [&'a str],
-            verified_probes: usize,
             backend_count: usize,
             failed_calls: usize,
             verify_failures: usize,
@@ -8011,7 +8010,6 @@ mod tests {
             Cycle {
                 name: "a backend call failed",
                 observed: &["a", "b", "c", "d"],
-                verified_probes: 8,
                 backend_count: 5,
                 failed_calls: 1,
                 verify_failures: 0,
@@ -8019,17 +8017,17 @@ mod tests {
             Cycle {
                 name: "a verification failed",
                 observed: &["a", "b", "c"],
-                verified_probes: 6,
                 backend_count: 4,
                 failed_calls: 0,
                 verify_failures: 1,
             },
         ];
         for cycle in cycles {
+            // Every probe matched, so only the failure count keeps the cycle from replacing.
             let (update, after) = run_pin_update(
                 Some(&["a", "b", "c", "d", "e"]),
                 cycle.observed,
-                cycle.verified_probes,
+                cycle.backend_count * ALGOS.len(),
                 cycle.backend_count,
                 cycle.failed_calls,
                 cycle.verify_failures,

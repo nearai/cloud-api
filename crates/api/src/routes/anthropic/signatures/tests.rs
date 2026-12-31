@@ -437,7 +437,7 @@ async fn cancellation_during_finalization_does_not_cancel_receipt() {
     assert_eq!(store.attempts.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn failed_or_timed_out_storage_preserves_response_without_retry() {
     for hanging in [false, true] {
         let store = Arc::new(ReceiptStore {

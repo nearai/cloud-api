@@ -892,6 +892,10 @@ async fn the_route_not_the_fallback_flag_decides_whether_a_third_party_may_serve
         },
     )
     .await;
+    // The vllm-only asks run out of retries; no test waits for the backoff.
+    stack
+        .pool
+        .set_retry_initial_delay(std::time::Duration::from_millis(1));
 
     let near = Arc::new(
         MockProvider::new_accept_all()

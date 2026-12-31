@@ -392,6 +392,7 @@ async fn the_poll_follows_the_interval_of_the_answer_and_applies_a_change() {
     .await;
     assert_eq!(config.snapshot().unwrap().version, 1);
     assert!(!f.disabled.load().contains(ProviderSource::Chutes));
+    let loaded = tokio::time::Instant::now();
 
     // `config_poll_secs` is 1 in the answer: the change lands without a restart.
     let mut changes = config.subscribe();
@@ -402,6 +403,10 @@ async fn the_poll_follows_the_interval_of_the_answer_and_applies_a_change() {
     .await
     .expect("the poll applies the change")
     .unwrap();
+    assert!(
+        loaded.elapsed() >= Duration::from_millis(900),
+        "polls are paced by the served interval (1 s), not made as fast as they can be"
+    );
     assert!(f.disabled.load().contains(ProviderSource::Chutes));
 }
 
@@ -415,18 +420,16 @@ async fn dropping_every_handle_ends_the_poll() {
         .await;
     let f = fixture(&server);
     let settings = Arc::new(AdminSettingsService::builder().build());
-    let config = RuntimeConfig::start(
-        f.client.clone(),
-        settings,
-        None,
-        RuntimeConfigOptions::default(),
-    )
-    .await;
+    let options = RuntimeConfigOptions {
+        poll_interval_override: Some(Duration::from_millis(50)),
+        ..RuntimeConfigOptions::default()
+    };
+    let config = RuntimeConfig::start(f.client.clone(), settings, None, options).await;
     drop(config);
     drop(f);
-    // The poll wakes after its 1 s interval, finds no handle and stops: no request
+    // The poll wakes after its interval, finds no handle and stops: no request
     // follows the first one.
-    // sleep: longer than the poll interval: a poll that did not stop would call again.
-    tokio::time::sleep(Duration::from_millis(1600)).await;
+    // sleep: several poll intervals: a poll that did not stop would call again.
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }

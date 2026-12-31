@@ -34,6 +34,7 @@ cargo nextest run --test integration_tests   # provider tests (mock provider; US
 cargo nextest run -p api --test e2e_mock_cp  # mock cloud-platform e2e (must be nextest: process-wide state)
 python3 scripts/check_zdr_logging.py         # logging tripwire (CI lint)
 python3 -B -m unittest discover -s scripts/tests   # tests for the CI scripts
+python3 scripts/check_test_rules.py         # test rules (.claude/rules/testing.md), run by CI Lint
 python3 scripts/affected_crates.py --paths-file <file>   # crates a change reaches (CI test selection)
 ```
 

@@ -23,3 +23,13 @@ A test earns its place only if it fails when the behavior it covers breaks. Exer
 ## Reliable tests
 
 - Make tests reliable through isolation and deterministic synchronization. Wait for asynchronous outcomes with deadline-bounded polling of the exact observable result.
+- Parallel by default: nextest runs each test in its own process, so run tests with nextest only. A test that needs exclusive use of a shared resource goes in a `[test-groups]` entry of `.config/nextest.toml` with `max-threads = 1` and a comment naming the resource (none today).
+- No fixed sleep to wait and no retry for a flake: wait on the event, poll with a deadline, or shorten the limit under test. A sleep the test itself needs carries `// sleep: <why>`.
+- A unit test stays under 1 s and an e2e test under 5 s. A paused Tokio clock is only for tests with no socket, `spawn_blocking` or `std::time::Instant`.
+
+## Lean tests
+
+- Use the lowest tier that proves the behavior.
+- Extend a table or scenario before adding a test: one path, one test, and no repeat of a lower tier's cases in a higher one.
+- A flow whose steps depend on each other is one test with ordered steps.
+- `#[ignore = "needs ..."]` says what the test needs; no `#[should_panic]` (assert on the error). `scripts/check_test_rules.py` checks these, `#[serial]` and sleeps in the CI Lint job.

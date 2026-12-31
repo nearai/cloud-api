@@ -31,7 +31,7 @@ where
         }
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         // sleep: poll interval of a deadline-bounded wait.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -64,6 +64,13 @@ async fn prepared(options: StackOptions, prepare: impl FnOnce(&MockCp)) -> Stack
     Stack::build(cp, options).await
 }
 
+/// Polls at a test's pace: a served interval is whole seconds.
+fn fast_poll() -> StackOptions {
+    let mut options = StackOptions::default();
+    options.runtime_config.poll_interval_override = Some(Duration::from_millis(50));
+    options
+}
+
 fn chutes_disabled(version: u64, poll_secs: u64) -> Value {
     runtime_config(
         version,
@@ -88,6 +95,7 @@ async fn the_process_is_not_ready_until_the_first_load() {
             initial_attempts: 2,
             initial_pause: Duration::from_millis(20),
             not_ready_retry: Duration::from_millis(100),
+            poll_interval_override: None,
         },
         ..StackOptions::default()
     };
@@ -155,14 +163,13 @@ async fn the_process_is_not_ready_until_the_first_load() {
 
 #[tokio::test]
 async fn an_unchanged_document_answers_304_and_keeps_the_state() {
-    let stack = prepared(StackOptions::default(), |cp| {
+    let stack = prepared(fast_poll(), |cp| {
         cp.runtime_config.serve(chutes_disabled(7, 1));
     })
     .await;
     assert_eq!(health(&stack).await.0, 200);
     assert!(chutes_is_disabled(&stack));
 
-    let loaded = Instant::now();
     eventually(Duration::from_secs(8), "two polls", || async {
         stack
             .cp
@@ -172,10 +179,6 @@ async fn an_unchanged_document_answers_304_and_keeps_the_state() {
             >= 3
     })
     .await;
-    assert!(
-        loaded.elapsed() >= Duration::from_millis(1500),
-        "polls are paced by the served interval (1 s), not made as fast as they can be"
-    );
     let calls = stack.cp.calls("GET", "/v1/internal/runtime-config").await;
     assert!(
         calls[0].headers.get("if-none-match").is_none(),
@@ -215,7 +218,7 @@ async fn an_unchanged_document_answers_304_and_keeps_the_state() {
 
 #[tokio::test]
 async fn an_error_or_an_unusable_answer_keeps_the_last_good_copy() {
-    let stack = prepared(StackOptions::default(), |cp| {
+    let stack = prepared(fast_poll(), |cp| {
         cp.runtime_config.serve(chutes_disabled(3, 1));
     })
     .await;
@@ -268,10 +271,14 @@ async fn an_error_or_an_unusable_answer_keeps_the_last_good_copy() {
         runtime_config(5, json!({"tinfoil_trust": {"router_sigstore": "no"}}), 1),
     ];
     for (n, doc) in invalid.into_iter().enumerate() {
-        stack.cp.runtime_config.serve_refused(doc);
-        eventually(Duration::from_secs(5), "the refused document", || async {
+        let refused = || {
             refreshes(&stack, "error", Some("invalid")) + refreshes(&stack, "error", Some("decode"))
-                > 1 + n
+        };
+        let before = refused();
+        stack.cp.runtime_config.serve_refused(doc);
+        // Two more: a poll already in flight may still carry the previous document.
+        eventually(Duration::from_secs(5), "the refused document", || async {
+            refused() >= before + 2
         })
         .await;
         assert!(chutes_is_disabled(&stack), "refused document {n}");
@@ -319,7 +326,7 @@ async fn a_served_switch_changes_a_routing_decision_without_a_restart() {
                 QWEN_INPUT_COST,
                 QWEN_OUTPUT_COST,
             )],
-            ..StackOptions::default()
+            ..fast_poll()
         },
         |cp| cp.runtime_config.serve(runtime_config(1, json!({}), 1)),
     )

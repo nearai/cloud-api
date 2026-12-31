@@ -56,6 +56,7 @@ impl Default for StackOptions {
                 initial_attempts: 2,
                 initial_pause: Duration::from_millis(20),
                 not_ready_retry: Duration::from_millis(100),
+                poll_interval_override: None,
             },
             models: vec![CatalogModelFixture::listed(
                 E2E_QWEN_MODEL_NAME,
@@ -255,13 +256,13 @@ impl Stack {
     /// arrived (a streamed record is written after the response ends). Every record is checked
     /// against the JSON Schema the events crate generates and decoded by its strict decoder.
     pub async fn published(&self, count: usize) -> Vec<serde_json::Value> {
-        for _ in 0..200 {
+        for _ in 0..800 {
             let sent = usage_records(&self.usage.sent.lock().unwrap());
             if sent.len() >= count {
                 return sent.iter().map(|b| crate::records::checked(b)).collect();
             }
             // sleep: poll interval of a bounded wait.
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!(
             "expected {count} usage records, got {}",
@@ -272,13 +273,13 @@ impl Stack {
     /// Waits until the usage topics have been offered at least `count` records in all,
     /// refused ones included, and returns every usage record offered.
     pub async fn offered(&self, count: usize) -> Vec<serde_json::Value> {
-        for _ in 0..200 {
+        for _ in 0..800 {
             let offered = usage_records(&self.usage.offered.lock().unwrap());
             if offered.len() >= count {
                 return offered.iter().map(|b| crate::records::checked(b)).collect();
             }
             // sleep: poll interval of a bounded wait.
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!(
             "expected {count} usage records offered, got {}",

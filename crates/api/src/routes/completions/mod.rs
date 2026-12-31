@@ -79,6 +79,20 @@ pub use score::*;
 
 // Timeout for synchronous usage recording before response is returned
 const USAGE_RECORDING_TIMEOUT_SECS: u64 = 5;
+static USAGE_RECORDING_LIMIT_OVERRIDE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+
+/// Shorten how long a route waits for its usage record, so that a test can outlast the
+/// limit without waiting for it. Unset in production; a second call is a no-op.
+pub fn set_usage_recording_limit(limit: Duration) {
+    let _ = USAGE_RECORDING_LIMIT_OVERRIDE.set(limit);
+}
+
+fn usage_recording_limit() -> Duration {
+    USAGE_RECORDING_LIMIT_OVERRIDE
+        .get()
+        .copied()
+        .unwrap_or(Duration::from_secs(USAGE_RECORDING_TIMEOUT_SECS))
+}
 
 // Upper bound on leading SSE control events (keepalive comments, blank
 // lines) consumed while peeking for the first parsed chunk. Real upstreams
@@ -427,7 +441,7 @@ pub(super) async fn record_usage_before_response(
     let counted_ticket = usage_ticket.clone();
     // Decided and built once: both attempts send the same bytes.
     let planned = tokio::time::timeout(
-        Duration::from_secs(USAGE_RECORDING_TIMEOUT_SECS),
+        usage_recording_limit(),
         services::usage_sink::plan(request.clone(), usage_ticket, model_name),
     )
     .await;
@@ -448,7 +462,7 @@ pub(super) async fn record_usage_before_response(
 
     for attempt in 1..=2 {
         let failure_kind = match tokio::time::timeout(
-            Duration::from_secs(USAGE_RECORDING_TIMEOUT_SECS),
+            usage_recording_limit(),
             // The publish runs on its own task with its whole budget (topic retries, then the
             // spill queue, about 55 s); this limit bounds only how long the route waits. A
             // publish that fails outright inside the limit gets one more try.

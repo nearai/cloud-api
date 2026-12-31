@@ -107,10 +107,7 @@ async fn interrupted_reasoning_and_custom_arguments_keep_the_original_failure() 
         .stream_error_cause
         .expect("original provider failure");
     assert_eq!(error.http_status_code(), 429);
-    response.output = ResponseServiceImpl::select_output_items(
-        items.list_by_response(response_id).unwrap(),
-        &HashSet::new(),
-    );
+    response.output = items.list_by_response(response_id).unwrap();
     assert_eq!(response.output.len(), 1);
     assert!(
         matches!(&response.output[0], models::ResponseOutputItem::Reasoning {
@@ -322,7 +319,7 @@ async fn failed_response_keeps_identity_sequence_partial_output_and_usage() {
             next_response_ids: vec![],
             created_at: response.created_at,
             role: "assistant".to_string(),
-            content: vec![models::ResponseContentItem::OutputText {
+            content: vec![models::ResponseOutputContent::OutputText {
                 text: "partial output".to_string(),
                 annotations: vec![],
                 logprobs: vec![],

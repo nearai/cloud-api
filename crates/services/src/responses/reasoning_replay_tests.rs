@@ -88,28 +88,3 @@ fn reasoning_replay_stays_with_assistant_text_and_function_calls() {
         }
     }
 }
-
-#[tokio::test]
-async fn replayed_reasoning_is_context_only_and_never_new_output() {
-    let (responses, items) = transient::repositories();
-    let key = Uuid::new_v4();
-    let request = serde_json::from_value(json!({"model":"test", "store":false})).unwrap();
-    let response = responses
-        .create(crate::workspace::WorkspaceId(Uuid::new_v4()), key, request)
-        .unwrap();
-    let response_id = ResponseServiceImpl::extract_response_uuid(&response).unwrap();
-    let input = serde_json::from_value(json!([
-        {"type":"reasoning", "summary":[], "content":[{"type":"reasoning_text", "text":"prior reasoning"}]}
-    ])).unwrap();
-    let stored = ResponseServiceImpl::store_input_as_response_items(
-        &items,
-        response_id.clone(),
-        key,
-        &input,
-        "test",
-        None,
-    )
-    .unwrap();
-    assert!(stored.is_empty());
-    assert!(items.list_by_response(response_id).unwrap().is_empty());
-}

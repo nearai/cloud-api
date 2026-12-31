@@ -6,6 +6,7 @@ use inference_providers::attested::chutes::{
     Config, Provider,
 };
 use inference_providers::mock::MockProvider;
+use inference_providers::ChatCompletionParams;
 use inference_providers::ProviderTier;
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};

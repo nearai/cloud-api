@@ -7,6 +7,7 @@ use super::failover::TTFT_WARMUP_SAMPLES;
 use super::provider_attribution::ServedProviderResult;
 use super::*;
 use inference_providers::nearai;
+use inference_providers::{ChatCompletionParams, StreamingResult};
 
 fn provider_model(
     model_id: &str,

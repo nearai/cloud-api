@@ -3,6 +3,7 @@ use super::error_classify::{
 };
 use super::provider_attribution::ServedProviderResult;
 use super::*;
+use inference_providers::ChatCompletionParams;
 
 #[derive(Clone, Copy)]
 pub(super) enum BudgetOperation {

@@ -1442,7 +1442,6 @@ mod tests {
             created_at: 0,
             status: ResponseStatus::Completed,
             background: false,
-            conversation: None,
             error: None,
             incomplete_details: None,
             instructions: None,
@@ -1454,8 +1453,6 @@ mod tests {
             previous_response_id: None,
             next_response_ids: vec![],
             prompt_cache_key: None,
-            prompt_cache_retention: None,
-            reasoning: None,
             safety_identifier: None,
             service_tier: "default".to_string(),
             store: false,
@@ -1466,7 +1463,6 @@ mod tests {
             top_p: 1.0,
             truncation: "disabled".to_string(),
             usage: Usage::new(0, 0),
-            user: None,
             metadata: None,
         }
     }

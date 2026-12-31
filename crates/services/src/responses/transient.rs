@@ -63,10 +63,8 @@ fn initial_response(request: models::CreateResponseRequest) -> (Uuid, models::Re
             object: "response".to_string(),
             created_at: now,
             status: models::ResponseStatus::InProgress,
-            // Stateless requests never retain a response in the background or
-            // attach it to a persisted conversation.
+            // Stateless requests never retain a response in the background.
             background: false,
-            conversation: None,
             error: None,
             incomplete_details: None,
             instructions: request.instructions,
@@ -78,8 +76,6 @@ fn initial_response(request: models::CreateResponseRequest) -> (Uuid, models::Re
             previous_response_id: None,
             next_response_ids: vec![],
             prompt_cache_key: request.prompt_cache_key,
-            prompt_cache_retention: None,
-            reasoning: None,
             safety_identifier: request.safety_identifier,
             service_tier: "default".to_string(),
             store: false,
@@ -100,7 +96,6 @@ fn initial_response(request: models::CreateResponseRequest) -> (Uuid, models::Re
             top_p: request.top_p.unwrap_or(1.0),
             truncation: "disabled".to_string(),
             usage: models::Usage::new(0, 0),
-            user: None,
             metadata: Some(request.metadata.unwrap_or_else(|| serde_json::json!({}))),
         },
     )
@@ -113,7 +108,7 @@ fn decorate_response_item(
     let response_id = response.id.clone();
     let previous_response_id = response.previous_response_id.clone();
     // Stream events and the final output share the request's creation time,
-    // even when search execution crosses a wall-clock second boundary.
+    // even when generation crosses a wall-clock second boundary.
     let created_at = response.created_at;
 
     match item {
@@ -125,39 +120,7 @@ fn decorate_response_item(
             model,
             ..
         }
-        | models::ResponseOutputItem::ToolCall {
-            response_id: item_response_id,
-            previous_response_id: item_previous_response_id,
-            next_response_ids,
-            created_at: item_created_at,
-            model,
-            ..
-        }
-        | models::ResponseOutputItem::WebSearchCall {
-            response_id: item_response_id,
-            previous_response_id: item_previous_response_id,
-            next_response_ids,
-            created_at: item_created_at,
-            model,
-            ..
-        }
         | models::ResponseOutputItem::Reasoning {
-            response_id: item_response_id,
-            previous_response_id: item_previous_response_id,
-            next_response_ids,
-            created_at: item_created_at,
-            model,
-            ..
-        }
-        | models::ResponseOutputItem::McpCall {
-            response_id: item_response_id,
-            previous_response_id: item_previous_response_id,
-            next_response_ids,
-            created_at: item_created_at,
-            model,
-            ..
-        }
-        | models::ResponseOutputItem::McpApprovalRequest {
             response_id: item_response_id,
             previous_response_id: item_previous_response_id,
             next_response_ids,
@@ -193,7 +156,6 @@ fn decorate_response_item(
             *next_response_ids = vec![];
             *item_created_at = created_at;
         }
-        models::ResponseOutputItem::McpListTools { .. } => {}
     }
 }
 
@@ -332,22 +294,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn search_items_keep_the_response_timestamp_and_match_stream_items() {
+    async fn items_keep_the_response_timestamp_and_match_stream_items() {
         let store = Arc::new(TransientResponseStore::default());
         let (response_id, mut response) = initial_response(request());
         response.created_at = 1_700_000_000;
-        let stream_item = models::ResponseOutputItem::WebSearchCall {
-            id: format!("ws_{}", Uuid::new_v4().simple()),
-            response_id: response.id.clone(),
-            previous_response_id: None,
-            next_response_ids: vec![],
-            created_at: response.created_at,
-            status: models::ResponseItemStatus::Completed,
-            action: models::WebSearchAction::Search {
-                query: "example".to_string(),
-            },
-            model: response.model.clone(),
-        };
+        let stamped =
+            |response_id: &str, created_at, model: &str| models::ResponseOutputItem::FunctionCall {
+                id: "fc_1".to_string(),
+                response_id: response_id.to_string(),
+                previous_response_id: None,
+                next_response_ids: vec![],
+                created_at,
+                call_id: "call_1".to_string(),
+                name: "lookup".to_string(),
+                arguments: "{}".to_string(),
+                thought_signature: None,
+                status: "completed".to_string(),
+                model: model.to_string(),
+            };
+        let generated = stamped("", 0, "");
+        let stream_item = stamped(&response.id, response.created_at, &response.model);
         store
             .responses
             .lock()
@@ -356,11 +322,7 @@ mod tests {
         let items = TransientResponseItemsRepository { store };
 
         let returned = items
-            .create(
-                models::ResponseId(response_id),
-                Uuid::new_v4(),
-                stream_item.clone(),
-            )
+            .create(models::ResponseId(response_id), Uuid::new_v4(), generated)
             .unwrap();
         let stored = items
             .list_by_response(models::ResponseId(response_id))
@@ -389,7 +351,6 @@ mod tests {
         // values when the transient response is constructed.
         assert!(!response.store);
         assert!(!response.background);
-        assert!(response.conversation.is_none());
         assert!(
             response.tools.is_empty(),
             "a no-tools request must not implicitly enable web_search"

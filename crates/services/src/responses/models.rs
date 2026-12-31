@@ -430,9 +430,8 @@ pub struct ResponseObject {
     pub created_at: i64,
     pub status: ResponseStatus,
     #[serde(default)]
+    #[schema(required = true)]
     pub background: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub conversation: Option<ConversationResponseReference>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ResponseError>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -449,30 +448,30 @@ pub struct ResponseObject {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_response_id: Option<String>, // Previous response ID (parent in thread)
     #[serde(default)]
+    #[schema(required = true)]
     pub next_response_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_cache_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub prompt_cache_retention: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reasoning: Option<ResponseReasoningOutput>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub safety_identifier: Option<String>,
     #[serde(default = "default_service_tier")]
+    #[schema(required = true)]
     pub service_tier: String,
     pub store: bool,
     pub temperature: f32,
+    // The OpenAPI document describes these two with the HTTP layer's client-tool schemas.
+    #[schema(value_type = Object)]
     pub tool_choice: ResponseToolChoiceOutput,
-    #[schema(value_type = Vec<StatelessResponseTool>)]
+    #[schema(value_type = Vec<Object>)]
     pub tools: Vec<ResponseTool>,
     #[serde(default)]
+    #[schema(required = true)]
     pub top_logprobs: i32,
     pub top_p: f32,
     #[serde(default = "default_truncation")]
+    #[schema(required = true)]
     pub truncation: String,
     pub usage: Usage,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub user: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<serde_json::Value>,
 }
@@ -483,12 +482,6 @@ fn default_service_tier() -> String {
 
 fn default_truncation() -> String {
     "disabled".to_string()
-}
-
-/// Conversation reference in response object
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct ConversationResponseReference {
-    pub id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
@@ -527,65 +520,43 @@ pub enum ResponseOutputItem {
     Message {
         id: String,
         #[serde(default)]
+        #[schema(required = true)]
         response_id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         previous_response_id: Option<String>,
         #[serde(default)]
+        #[schema(required = true)]
         next_response_ids: Vec<String>,
         #[serde(default)]
+        #[schema(required = true)]
         created_at: i64,
         status: ResponseItemStatus,
         role: String,
+        // Input variants are only held in request memory; a response body
+        // carries output content.
+        #[schema(value_type = Vec<ResponseOutputContent>)]
         content: Vec<ResponseContentItem>,
         model: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         metadata: Option<serde_json::Value>,
     },
-    #[serde(rename = "tool_call")]
-    ToolCall {
-        id: String,
-        #[serde(default)]
-        response_id: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        previous_response_id: Option<String>,
-        #[serde(default)]
-        next_response_ids: Vec<String>,
-        #[serde(default)]
-        created_at: i64,
-        status: ResponseItemStatus,
-        tool_type: String,
-        function: ResponseOutputFunction,
-        model: String,
-    },
-    #[serde(rename = "web_search_call")]
-    WebSearchCall {
-        id: String,
-        #[serde(default)]
-        response_id: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        previous_response_id: Option<String>,
-        #[serde(default)]
-        next_response_ids: Vec<String>,
-        #[serde(default)]
-        created_at: i64,
-        status: ResponseItemStatus,
-        action: WebSearchAction,
-        model: String,
-    },
     #[serde(rename = "reasoning")]
     Reasoning {
         id: String,
         #[serde(default)]
+        #[schema(required = true)]
         response_id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         previous_response_id: Option<String>,
         #[serde(default)]
+        #[schema(required = true)]
         next_response_ids: Vec<String>,
         #[serde(default)]
+        #[schema(required = true)]
         created_at: i64,
         status: ResponseItemStatus,
         #[serde(default, with = "super::reasoning_wire::summary")]
-        #[schema(value_type = Vec<ReasoningSummaryPart>)]
+        #[schema(value_type = Vec<ReasoningSummaryPart>, required = true)]
         summary: String,
         #[serde(
             default,
@@ -596,60 +567,6 @@ pub enum ResponseOutputItem {
         content: String,
         model: String,
     },
-    /// MCP tool list - emitted after connecting to an MCP server.
-    /// Clients can include this in subsequent requests to skip tool discovery.
-    #[serde(rename = "mcp_list_tools")]
-    McpListTools {
-        id: String,
-        server_label: String,
-        tools: Vec<McpDiscoveredTool>,
-        /// Error message if the server could not list tools
-        #[serde(skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-    },
-    /// MCP tool call - emitted after executing a tool on an MCP server
-    #[serde(rename = "mcp_call")]
-    McpCall {
-        id: String,
-        #[serde(default)]
-        response_id: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        previous_response_id: Option<String>,
-        #[serde(default)]
-        next_response_ids: Vec<String>,
-        #[serde(default)]
-        created_at: i64,
-        server_label: String,
-        name: String,
-        arguments: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        output: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        approval_request_id: Option<String>,
-        /// Status of the tool call: in_progress, completed, incomplete, calling, or failed
-        #[serde(skip_serializing_if = "Option::is_none")]
-        status: Option<String>,
-        model: String,
-    },
-    /// MCP approval request - emitted when a tool requires approval
-    #[serde(rename = "mcp_approval_request")]
-    McpApprovalRequest {
-        id: String,
-        #[serde(default)]
-        response_id: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        previous_response_id: Option<String>,
-        #[serde(default)]
-        next_response_ids: Vec<String>,
-        #[serde(default)]
-        created_at: i64,
-        server_label: String,
-        name: String,
-        arguments: String,
-        model: String,
-    },
     /// Function call requiring client execution
     /// Emitted when the LLM calls an external function that must be executed by the client.
     /// The client should execute the function and submit a FunctionCallOutput input.
@@ -657,12 +574,15 @@ pub enum ResponseOutputItem {
     FunctionCall {
         id: String,
         #[serde(default)]
+        #[schema(required = true)]
         response_id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         previous_response_id: Option<String>,
         #[serde(default)]
+        #[schema(required = true)]
         next_response_ids: Vec<String>,
         #[serde(default)]
+        #[schema(required = true)]
         created_at: i64,
         /// The LLM's tool_call_id for correlation with FunctionCallOutput
         call_id: String,
@@ -684,12 +604,15 @@ pub enum ResponseOutputItem {
     FunctionCallOutput {
         id: String,
         #[serde(default)]
+        #[schema(required = true)]
         response_id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         previous_response_id: Option<String>,
         #[serde(default)]
+        #[schema(required = true)]
         next_response_ids: Vec<String>,
         #[serde(default)]
+        #[schema(required = true)]
         created_at: i64,
         /// The call_id from the FunctionCall this is a response to
         call_id: String,
@@ -703,12 +626,7 @@ impl ResponseOutputItem {
     pub fn id(&self) -> &str {
         match self {
             ResponseOutputItem::Message { id, .. } => id,
-            ResponseOutputItem::ToolCall { id, .. } => id,
-            ResponseOutputItem::WebSearchCall { id, .. } => id,
             ResponseOutputItem::Reasoning { id, .. } => id,
-            ResponseOutputItem::McpListTools { id, .. } => id,
-            ResponseOutputItem::McpCall { id, .. } => id,
-            ResponseOutputItem::McpApprovalRequest { id, .. } => id,
             ResponseOutputItem::FunctionCall { id, .. } => id,
             ResponseOutputItem::FunctionCallOutput { id, .. } => id,
         }
@@ -718,12 +636,7 @@ impl ResponseOutputItem {
     pub fn status(&self) -> ResponseItemStatus {
         match self {
             ResponseOutputItem::Message { status, .. } => status.clone(),
-            ResponseOutputItem::ToolCall { status, .. } => status.clone(),
-            ResponseOutputItem::WebSearchCall { status, .. } => status.clone(),
             ResponseOutputItem::Reasoning { status, .. } => status.clone(),
-            ResponseOutputItem::McpListTools { .. } => ResponseItemStatus::Completed,
-            ResponseOutputItem::McpCall { .. } => ResponseItemStatus::Completed,
-            ResponseOutputItem::McpApprovalRequest { .. } => ResponseItemStatus::InProgress,
             ResponseOutputItem::FunctionCall { status, .. } => match status.as_str() {
                 "completed" => ResponseItemStatus::Completed,
                 "failed" => ResponseItemStatus::Failed,
@@ -734,82 +647,15 @@ impl ResponseOutputItem {
         }
     }
 
-    /// Get the model of the output item
-    pub fn model(&self) -> Option<&str> {
-        match self {
-            ResponseOutputItem::Message { model, .. } => Some(model),
-            ResponseOutputItem::ToolCall { model, .. } => Some(model),
-            ResponseOutputItem::WebSearchCall { model, .. } => Some(model),
-            ResponseOutputItem::Reasoning { model, .. } => Some(model),
-            ResponseOutputItem::McpListTools { .. } => None,
-            ResponseOutputItem::McpCall { model, .. } => Some(model),
-            ResponseOutputItem::McpApprovalRequest { model, .. } => Some(model),
-            ResponseOutputItem::FunctionCall { model, .. } => Some(model),
-            ResponseOutputItem::FunctionCallOutput { .. } => None,
-        }
-    }
-
     /// Get the response_id of the output item
     pub fn response_id(&self) -> Option<&str> {
         match self {
             ResponseOutputItem::Message { response_id, .. } => Some(response_id),
-            ResponseOutputItem::ToolCall { response_id, .. } => Some(response_id),
-            ResponseOutputItem::WebSearchCall { response_id, .. } => Some(response_id),
             ResponseOutputItem::Reasoning { response_id, .. } => Some(response_id),
-            ResponseOutputItem::McpListTools { .. } => None,
-            ResponseOutputItem::McpCall { response_id, .. } => Some(response_id),
-            ResponseOutputItem::McpApprovalRequest { response_id, .. } => Some(response_id),
             ResponseOutputItem::FunctionCall { response_id, .. } => Some(response_id),
             ResponseOutputItem::FunctionCallOutput { response_id, .. } => Some(response_id),
         }
     }
-
-    /// Get the previous_response_id of the output item
-    pub fn previous_response_id(&self) -> Option<&str> {
-        match self {
-            ResponseOutputItem::Message {
-                previous_response_id,
-                ..
-            } => previous_response_id.as_deref(),
-            ResponseOutputItem::ToolCall {
-                previous_response_id,
-                ..
-            } => previous_response_id.as_deref(),
-            ResponseOutputItem::WebSearchCall {
-                previous_response_id,
-                ..
-            } => previous_response_id.as_deref(),
-            ResponseOutputItem::Reasoning {
-                previous_response_id,
-                ..
-            } => previous_response_id.as_deref(),
-            ResponseOutputItem::McpListTools { .. } => None,
-            ResponseOutputItem::McpCall {
-                previous_response_id,
-                ..
-            } => previous_response_id.as_deref(),
-            ResponseOutputItem::McpApprovalRequest {
-                previous_response_id,
-                ..
-            } => previous_response_id.as_deref(),
-            ResponseOutputItem::FunctionCall {
-                previous_response_id,
-                ..
-            } => previous_response_id.as_deref(),
-            ResponseOutputItem::FunctionCallOutput {
-                previous_response_id,
-                ..
-            } => previous_response_id.as_deref(),
-        }
-    }
-}
-
-/// Web search action details
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-#[serde(tag = "type")]
-pub enum WebSearchAction {
-    #[serde(rename = "search")]
-    Search { query: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -836,7 +682,6 @@ pub enum TextAnnotation {
 }
 
 /// Unified content item that can represent both user inputs and assistant outputs
-/// This replaces ResponseOutputContent and correctly represents semantic types
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "type")]
 pub enum ResponseContentItem {
@@ -866,52 +711,6 @@ pub enum ResponseContentItem {
         #[serde(default)]
         logprobs: Vec<serde_json::Value>,
     },
-
-    #[serde(rename = "tool_calls")]
-    ToolCalls {
-        tool_calls: Vec<ResponseOutputToolCall>,
-    },
-
-    #[serde(rename = "output_image")]
-    OutputImage {
-        /// Image data array (matches OpenAI format)
-        data: Vec<ImageOutputData>,
-        /// Optional URL (future support)
-        #[serde(skip_serializing_if = "Option::is_none")]
-        url: Option<String>,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct ImageOutputData {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub b64_json: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub revised_prompt: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct ResponseOutputFunction {
-    pub name: String,
-    pub arguments: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct ResponseOutputToolCall {
-    pub id: String,
-    #[serde(rename = "type")]
-    pub type_: String,
-    pub function: ResponseOutputFunction,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct ResponseReasoningOutput {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -939,16 +738,6 @@ pub enum ResponseOutputContent {
         annotations: Vec<TextAnnotation>,
         #[serde(default)]
         logprobs: Vec<serde_json::Value>,
-    },
-    #[serde(rename = "tool_calls")]
-    ToolCalls {
-        tool_calls: Vec<ResponseOutputToolCall>,
-    },
-    #[serde(rename = "output_image")]
-    OutputImage {
-        data: Vec<ImageOutputData>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        url: Option<String>,
     },
 }
 
@@ -1421,44 +1210,6 @@ mod tests {
                 );
             }
             _ => panic!("Expected Message variant"),
-        }
-    }
-
-    #[test]
-    fn test_deserialize_old_response_item_tool_call_without_new_fields() {
-        let old_json = json!({
-            "type": "tool_call",
-            "id": "tool_456",
-            "status": "completed",
-            "tool_type": "function",
-            "function": {
-                "name": "test_function",
-                "arguments": "{}"
-            },
-            "model": "gpt-4"
-        });
-
-        let result: Result<ResponseOutputItem, _> = serde_json::from_value(old_json);
-
-        assert!(
-            result.is_ok(),
-            "Failed to deserialize old tool_call format: {:?}",
-            result.err()
-        );
-
-        let item = result.unwrap();
-        match item {
-            ResponseOutputItem::ToolCall {
-                response_id,
-                created_at,
-                next_response_ids,
-                ..
-            } => {
-                assert_eq!(response_id, "");
-                assert_eq!(created_at, 0);
-                assert_eq!(next_response_ids.len(), 0);
-            }
-            _ => panic!("Expected ToolCall variant"),
         }
     }
 
@@ -2289,6 +2040,80 @@ mod tests {
             assert!(
                 error.to_string().contains(unsupported_type),
                 "deserialization error should identify {unsupported_type}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn request_parses_text_input_multipart_input_and_function_tools() {
+        let request: CreateResponseRequest = serde_json::from_value(json!({
+            "model": "gpt-4.1",
+            "instructions": "You are a helpful assistant.",
+            "input": "Hello!",
+            "stream": true,
+            "temperature": 0.7,
+            "max_output_tokens": 1000,
+            "tools": [{
+                "type": "function",
+                "name": "get_current_weather",
+                "description": "Get the current weather in a given location",
+                "parameters": {"type": "object"}
+            }],
+            "tool_choice": "auto"
+        }))
+        .unwrap();
+        assert!(matches!(request.input, Some(ResponseInput::Text(ref text)) if text == "Hello!"));
+        assert_eq!(
+            request.instructions.as_deref(),
+            Some("You are a helpful assistant.")
+        );
+        assert_eq!(request.stream, Some(true));
+        assert_eq!(request.temperature, Some(0.7));
+        assert_eq!(request.max_output_tokens, Some(1000));
+        assert!(matches!(
+            request.tools.as_deref(),
+            Some([ResponseTool::Function { name, description: Some(_), parameters: Some(_) }])
+                if name == "get_current_weather"
+        ));
+        assert!(matches!(
+            request.tool_choice,
+            Some(ResponseToolChoice::Auto(ref choice)) if choice == "auto"
+        ));
+
+        let request: CreateResponseRequest = serde_json::from_value(json!({
+            "model": "gpt-4.1",
+            "input": [{"role": "user", "content": [
+                {"type": "input_text", "text": "what is in this image?"},
+                {"type": "input_image", "image_url": "https://example.com/image.jpg"}
+            ]}]
+        }))
+        .unwrap();
+        let Some(ResponseInput::Items(items)) = request.input else {
+            panic!("expected input items");
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].role(), Some("user"));
+        let Some(ResponseContent::Parts(parts)) = items[0].content() else {
+            panic!("expected content parts");
+        };
+        assert!(matches!(
+            parts.as_slice(),
+            [
+                ResponseContentPart::InputText { text },
+                ResponseContentPart::InputImage { image_url: ResponseImageUrl::String(url), .. },
+            ] if text == "what is in this image?" && url == "https://example.com/image.jpg"
+        ));
+    }
+
+    #[test]
+    fn image_url_deserializes_from_a_string_or_an_object() {
+        let url = "https://example.com/image.jpg";
+        for (input, object) in [(json!(url), false), (json!({"url": url}), true)] {
+            let parsed: ResponseImageUrl = serde_json::from_value(input.clone()).unwrap();
+            assert_eq!(
+                matches!(parsed, ResponseImageUrl::Object { .. }),
+                object,
+                "{input}"
             );
         }
     }

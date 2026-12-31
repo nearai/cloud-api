@@ -1467,6 +1467,22 @@ mod tests {
             "Responses create-request schema must reference its supported tool schema"
         );
 
+        // The response object echoes the caller's declarations and choice.
+        let response = &spec["components"]["schemas"]["ResponseObject"]["properties"];
+        assert_eq!(
+            response["tools"]["items"]["$ref"],
+            "#/components/schemas/StatelessResponseToolSchema"
+        );
+        assert_eq!(
+            response["tool_choice"]["$ref"],
+            "#/components/schemas/StatelessToolChoiceSchema"
+        );
+
+        // A response message carries output content only, not the input parts.
+        assert!(!spec["components"]["schemas"]["ResponseOutputItem"]
+            .to_string()
+            .contains("ResponseContentItem"));
+
         let response_tool_schema = &spec["components"]["schemas"]["StatelessResponseToolSchema"];
         assert!(
             response_tool_schema.is_object(),

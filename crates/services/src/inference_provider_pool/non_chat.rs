@@ -1,3 +1,5 @@
+//! Every request that is not a chat completion.
+
 use super::failover::BudgetOperation;
 use super::provider_attribution::served_provider_attribution;
 use super::*;
@@ -441,6 +443,10 @@ impl InferenceProviderPool {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "provider loop with rerank-specific error mapping"
+    )]
     pub async fn rerank(&self, params: RerankParams) -> Result<RerankResponse, RerankError> {
         let model_id = params.model.clone();
         let model_pub_key = params
@@ -623,6 +629,10 @@ impl InferenceProviderPool {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "provider loop with embeddings-specific error mapping"
+    )]
     pub async fn embeddings(
         &self,
         model: &str,
@@ -987,6 +997,10 @@ impl InferenceProviderPool {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "provider loop with score-specific error mapping"
+    )]
     pub async fn score(
         &self,
         params: inference_providers::ScoreParams,

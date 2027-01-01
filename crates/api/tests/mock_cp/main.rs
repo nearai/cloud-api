@@ -8,7 +8,8 @@
 #![allow(
     clippy::panic,
     clippy::unwrap_used,
-    reason = "test helpers fail the test by panicking"
+    clippy::too_many_lines,
+    reason = "test helpers fail the test by panicking; scenarios read top to bottom"
 )]
 
 mod admission;

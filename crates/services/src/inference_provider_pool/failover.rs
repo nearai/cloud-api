@@ -1,3 +1,5 @@
+//! Candidate selection and the retry loop.
+
 use super::error_classify::{
     record_provider_attempt, ProviderAttemptMetric, ProviderAttemptResult,
 };
@@ -537,6 +539,10 @@ impl InferenceProviderPool {
     #[expect(
         clippy::too_many_arguments,
         reason = "one retry loop parameterised by operation, routing and provider call"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "candidate filtering and the retry loop share per-attempt state"
     )]
     pub(super) async fn retry_with_fallback_inner<T, F, Fut>(
         &self,

@@ -1,3 +1,5 @@
+//! The provider pool: its state, provider registration, signing keys and attestation reports.
+
 use crate::attestation::AttestationVerifier;
 use config::ExternalProvidersConfig;
 use inference_providers::spki_verifier::{FingerprintState, SharedTlsRoots};

@@ -61,6 +61,10 @@ pub fn public_provider_error_message(
 }
 
 impl CompletionServiceImpl {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one exhaustive match from provider errors to client errors"
+    )]
     pub(crate) fn map_provider_error(
         model: &str,
         error: &inference_providers::CompletionError,

@@ -407,6 +407,10 @@ fn build_system(content: &serde_json::Value, caching_enabled: bool) -> Anthropic
 }
 
 /// Convert OpenAI messages to Anthropic format
+#[expect(
+    clippy::too_many_lines,
+    reason = "one loop over messages with an arm for each role"
+)]
 pub fn convert_messages(
     messages: &[ChatMessage],
 ) -> (Option<AnthropicSystem>, Vec<AnthropicMessage>) {

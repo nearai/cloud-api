@@ -62,6 +62,10 @@ impl Fleet {
     /// Fetch a chat signature from the backend that produced it. `Pooled`
     /// reuses the warm verified index client; `New` opens one new verified
     /// connection to the given index and leaves the pooled client alone.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "target selection and the retry loop for a signature not yet written"
+    )]
     pub(super) async fn fetch_signature(
         &self,
         chat_id: &str,

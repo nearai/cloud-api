@@ -729,6 +729,10 @@ impl CompletionServiceImpl {
 
 #[async_trait::async_trait]
 impl ports::CompletionServiceTrait for CompletionServiceImpl {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "resolves the model, builds provider params and wraps the stream"
+    )]
     async fn create_chat_completion_stream(
         &self,
         request: ports::CompletionRequest,
@@ -932,6 +936,10 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         Ok(event_stream)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "resolves the model, calls the provider, then records usage and signature"
+    )]
     async fn create_chat_completion(
         &self,
         request: ports::CompletionRequest,

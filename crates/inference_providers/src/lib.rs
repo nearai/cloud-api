@@ -53,6 +53,11 @@
 //! }
 //! ```
 
+#![cfg_attr(
+    test,
+    allow(clippy::too_many_lines, reason = "test cases read top to bottom")
+)]
+
 use reqwest::Client;
 
 pub mod anthropic_raw;

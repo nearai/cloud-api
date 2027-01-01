@@ -1,3 +1,5 @@
+//! Redacting chat requests and restoring their replies.
+
 use super::*;
 
 /// Decide whether to enable auto-redact based on the request, mutate the

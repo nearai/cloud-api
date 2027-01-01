@@ -562,6 +562,10 @@ impl Provider {
     /// unverified channel) if any stage fails. Discovery / evidence / invoke
     /// failures preserve the upstream HTTP status (via [`Self::map_client_error`]),
     /// so a rate-limit 429 is retryable rather than a flat 502.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one loop picks, verifies and prepares a candidate instance"
+    )]
     async fn verify_and_prepare(
         &self,
         request_json: &Value,

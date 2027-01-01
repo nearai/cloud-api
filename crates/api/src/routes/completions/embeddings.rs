@@ -123,6 +123,10 @@ pub(super) fn classify_rerank_or_score_provider_error(
         ("api_key" = [])
     )
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "validation, dispatch, error mapping and usage share one handler"
+)]
 pub async fn embeddings(
     State(app_state): State<AppState>,
     Extension(api_key): Extension<AuthenticatedApiKey>,

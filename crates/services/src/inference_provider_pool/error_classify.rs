@@ -1,3 +1,5 @@
+//! Retry decisions, error sanitizing and attempt metrics.
+
 use super::*;
 use inference_providers::models::CompletionError;
 use regex::Regex;

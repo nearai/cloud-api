@@ -179,6 +179,10 @@ pub async fn completions(
 // client, which is incompatible with reshaping the response into text_completion
 // format. Rather than silently bypass these privacy features (sending plaintext /
 // un-redacted prompts), we reject such requests with a 400.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy request checks and both response modes are still one handler"
+)]
 pub(super) async fn completions_inner(
     app_state: AppState,
     api_key: AuthenticatedApiKey,

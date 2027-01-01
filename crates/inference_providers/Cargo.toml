@@ -8,6 +8,8 @@ description.workspace = true
 
 [features]
 openapi = ["dep:utoipa"]
+# The mock provider. Enable it from `[dev-dependencies]` only.
+test-utils = []
 
 [dependencies]
 utoipa = { version = "6", optional = true, features = ["indexmap"] }

@@ -6,6 +6,10 @@ authors.workspace = true
 license.workspace = true
 description.workspace = true
 
+[features]
+# Test doubles for other crates' tests. Enable it from `[dev-dependencies]` only.
+test-utils = []
+
 [dependencies]
 async-trait = "0.1"
 serde = { version = "1.0", features = ["derive"] }
@@ -87,6 +91,7 @@ tokio-rustls = "0.26"
 hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
+inference_providers = { path = "../inference_providers", features = ["test-utils"] }
 
 [lints]
 workspace = true

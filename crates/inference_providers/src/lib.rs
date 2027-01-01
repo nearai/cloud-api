@@ -59,6 +59,7 @@ pub mod anthropic_raw;
 pub mod attested;
 pub mod bucket_keepalive;
 pub mod chunk_builder;
+#[cfg(any(test, feature = "test-utils"))]
 pub mod mock;
 pub mod models;
 pub mod non_attested;
@@ -81,8 +82,7 @@ use async_trait::async_trait;
 use futures_core::Stream;
 use models::{
     AttestationError, ChatChoice, ChatCompletionChunk, CompletionChunk, CompletionTokensDetails,
-    FunctionCall, FunctionCallDelta, ListModelsError, ModelsResponse, TextChoice, ToolCall,
-    ToolCallDelta,
+    FunctionCall, FunctionCallDelta, ListModelsError, ModelsResponse, ToolCall, ToolCallDelta,
 };
 use tokio_stream::StreamExt;
 
@@ -91,6 +91,7 @@ pub use anthropic_raw::{
     AnthropicRawEndpoint, AnthropicRawError, AnthropicRawHeaders, AnthropicRawRequest,
     AnthropicRawResponse,
 };
+#[cfg(any(test, feature = "test-utils"))]
 pub use mock::MockProvider;
 pub use models::strip_cache_control;
 pub use models::strip_reasoning_content;

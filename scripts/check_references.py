@@ -35,14 +35,14 @@ def find_problems():
         for number, line in enumerate(text.splitlines(), 1):
             gone = []
             if DOC.search(file):
-                links = re.findall(r"\]\((?!\w+:|#|/)([^)\s#]+)", line)
+                links = re.findall(r"\]\(<?(?!\w+:|#|/)([^)\s#?<>]+)", line)
                 gone += [p for p in links if os.path.normpath(os.path.join(here, p)) not in known]
                 paths = re.findall(r"`([\w.@/-]+/[\w.@/-]*)(?::[\w:,-]+)?`", line)
-                gone += [p for p in paths if p.split("/")[0] in known | {".."} and os.path.normpath(p) not in known
+                gone += [p for p in paths if p.removeprefix("./").split("/")[0] in known | {".."} and os.path.normpath(p) not in known
                          and os.path.normpath(os.path.join(here, p)) not in known]
             elif COMMENT.match(line):
                 docs = re.findall(r"(?<![\w./:-])[\w.-]+(?:/[\w.-]+)*\.md\b", line)
-                gone += [p for p in docs if p not in names and p.split("/")[0] in known | {p, ".."}
+                gone += [p for p in docs if p not in names and p.removeprefix("./").split("/")[0] in known | {p, ".."}
                          and os.path.normpath(p) not in known and os.path.normpath(os.path.join(here, p)) not in known]
             problems += [f"{file}:{number}: {p} is not here; for another repository write <repo>/<path>" for p in gone]
     for script in filter(SCRIPT.search, texts):
@@ -58,7 +58,7 @@ def find_problems():
 
 def self_test():
     planted = {
-        "README.md": "[a](gone.md) `docs/gone.txt` [b](docs/ok.md) `docs/ok.md:3` `other-repo/x.md` `scripts/run.sh`\n",
+        "README.md": "[a](gone.md) `./docs/gone.txt` [b](<docs/ok.md>) [c](docs/ok.md?x=1) [d](<https://a.b/c.md>) `docs/ok.md:3` `other-repo/x.md` `scripts/run.sh`\n",
         "docs/ok.md": "", "scripts/run.sh": "# see docs/lost.md, https://example.com/a.md\n", "scripts/unused.py": "",
         "tests/test_unused.py": "import unused\n",
     }
@@ -72,7 +72,7 @@ def self_test():
         subprocess.check_call(["git", "add", "-A"])
         found = sorted(re.split(r" is not here|: nothing", problem)[0] for problem in find_problems())
         os.chdir("/")
-    wanted = ["README.md:1: docs/gone.txt", "README.md:1: gone.md", "scripts/run.sh:1: docs/lost.md", "scripts/unused.py"]
+    wanted = ["README.md:1: ./docs/gone.txt", "README.md:1: gone.md", "scripts/run.sh:1: docs/lost.md", "scripts/unused.py"]
     return [] if found == wanted else [f"self-test found {found}, not {wanted}"]
 
 

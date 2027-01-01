@@ -69,10 +69,6 @@ Current prices, inference model resolution and the rest of the catalog remain
 available. This also covers pending profiles written by a newer server version.
 Validation of live pricing remains strict because it is used for billing.
 
-The pending metadata arrives with the model from the cloud-platform catalog and
-is stored in the existing model caches. The middleware reuses the shared resolve
-cache, without a separate pricing lookup on each request.
-
 These are advisory notices with the existing cache consistency bounds: a change
 shows once the caches refresh (30 seconds for resolution and, by default, for the
 catalog: `CP_CATALOG_CACHE_TTL_SECS`). Existing HTTP catalog cache directives are unchanged. As with deprecation

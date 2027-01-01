@@ -601,11 +601,11 @@ pub(super) async fn chat_completions_inner(
                 let (first_chunk, event_stream) =
                     inference_providers::peek_first_payload(stream, |next| {
                         let chunk = next?.as_ref().ok()?.chunk.as_ref()?;
-                        let id = match chunk {
-                            inference_providers::StreamChunk::Chat(c) => c.id.clone(),
-                            inference_providers::StreamChunk::Text(c) => c.id.clone(),
-                        };
-                        Some(Some(id).filter(|id| !id.trim().is_empty()))
+                        Some(
+                            Some(chunk.id())
+                                .filter(|id| !id.trim().is_empty())
+                                .map(str::to_string),
+                        )
                     })
                     .await;
                 let stream_chat_id: Option<String> = first_chunk.clone().flatten();

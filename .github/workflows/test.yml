@@ -142,6 +142,14 @@ jobs:
     - name: Test rules guard
       run: python3 scripts/check_test_rules.py
 
+    # vendor/dstack-sdk is a third-party copy outside the workspace; only crates/ is scanned.
+    - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+      with:
+        tool: cargo-machete@0.9.2
+        fallback: none
+    - name: Unused dependencies
+      run: cargo machete crates
+
   # Every test target except the e2e binary, which has its own job below. Targets are not
   # listed, so a new tests/*.rs file runs without a workflow change. None needs an external
   # service; live-backend tests are #[ignore].

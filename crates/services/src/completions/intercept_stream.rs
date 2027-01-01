@@ -267,6 +267,10 @@ where
     }
 
     /// Record usage and metrics. Called from Drop to ensure it always runs.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-of-stream usage and metrics read the same stream state"
+    )]
     fn record_usage_and_metrics(&self) {
         let request_id = self.request_id;
         let organization_id = self.organization_id;
@@ -587,6 +591,10 @@ where
 {
     type Item = Result<SSEEvent, inference_providers::CompletionError>;
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one state machine handling every kind of stream item"
+    )]
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         loop {
             if matches!(&self.state, StreamState::Streaming) {

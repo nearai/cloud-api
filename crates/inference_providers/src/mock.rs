@@ -3,6 +3,8 @@
 //! This module provides a mock provider that generates realistic responses
 //! without requiring external dependencies like VLLM.
 
+#![allow(clippy::too_many_lines, reason = "test double, built only for tests")]
+
 use crate::{
     AttestationError, AudioTranscriptionError, AudioTranscriptionParams,
     AudioTranscriptionResponse, ChatChoice, ChatCompletionChunk, ChatCompletionParams,

@@ -119,6 +119,10 @@ impl AttestationService {
         clippy::too_many_arguments,
         reason = "each argument is one query parameter of the attestation report"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the report build is a closure that shares the caching path's inputs"
+    )]
     pub(in crate::attestation) async fn get_attestation_report_impl(
         &self,
         model: Option<String>,

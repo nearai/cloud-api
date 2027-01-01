@@ -21,6 +21,10 @@ use super::*;
     ),
     security(("ApiKeyAuth" = []))
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "validation, dispatch, error mapping and usage share one handler"
+)]
 pub async fn score(
     State(app_state): State<AppState>,
     Extension(api_key): Extension<AuthenticatedApiKey>,

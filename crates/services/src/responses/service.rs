@@ -222,6 +222,10 @@ impl ResponseServiceImpl {
     }
 
     /// Process a completion stream and emit events for text deltas.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one event loop and its wrap-up share the accumulated output state"
+    )]
     async fn process_completion_stream(
         completion_stream: &mut Pin<
             Box<

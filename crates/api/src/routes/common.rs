@@ -367,6 +367,10 @@ pub(super) fn validate_non_chat_v4_encryption_headers(
     Ok(parsed)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "checks every encryption header and their allowed combinations in order"
+)]
 pub(super) fn validate_chat_encryption_headers(
     headers: &HeaderMap,
     min_e2ee_version: u8,

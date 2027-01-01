@@ -531,6 +531,10 @@ impl InferenceProviderPool {
             .build()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one discovery pass: count backends, probe each, then update the pins"
+    )]
     pub(super) async fn discover_model(
         url: &str,
         model_name: &str,

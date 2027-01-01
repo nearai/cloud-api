@@ -477,6 +477,10 @@ struct PrivacyRedactResponseDoc {
         ("api_key" = [])
     )
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "validates, classifies, applies the spans and bills in one handler"
+)]
 pub async fn privacy_redact(
     State(app_state): State<AppState>,
     Extension(api_key): Extension<AuthenticatedApiKey>,

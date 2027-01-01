@@ -3,7 +3,7 @@ use super::failover::{TTFT_EWMA_ALPHA_STABLE, TTFT_EWMA_ALPHA_WARMUP, TTFT_WARMU
 use super::*;
 use crate::common::encryption_headers;
 use inference_providers::models::CompletionError;
-use inference_providers::{ChatCompletionParams, StreamingResult, StreamingResultExt};
+use inference_providers::{peek_first_payload, ChatCompletionParams, StreamingResult};
 use std::collections::HashMap;
 
 /// Carry the routing pin to the provider for backend-key affinity. The NEAR
@@ -20,51 +20,6 @@ pub(super) fn reinsert_pubkey_pin(
             serde_json::Value::String(pub_key.to_string()),
         );
     }
-}
-
-/// Upper bound on leading SSE control events (keepalive comments, blank
-/// lines — chunk-less `SSEEvent`s) consumed while peeking for the first
-/// parsed chunk to establish sticky-routing. Real upstreams emit zero before
-/// the first data chunk; the cap stops a misbehaving upstream from stalling
-/// stream return or growing the stash unbounded (issue #701).
-const MAX_LEADING_CONTROL_EVENTS: usize = 32;
-
-/// Read up to the first parsed chunk of `stream` and return it whole.
-///
-/// Control events (blank lines, comments — no parsed chunk) may precede the
-/// first data chunk. They are consumed and stashed so the peek sees what
-/// follows them, then re-attached in order since their raw bytes are part of
-/// the signed stream (issue #701). Bounded by MAX_LEADING_CONTROL_EVENTS so a
-/// keepalive-only upstream can't stall stream return or grow the stash
-/// unbounded — past the cap the routing wrapper can still discover the ID
-/// during consumption.
-///
-/// An error that follows the control events is returned if `fails_on` accepts
-/// it, and otherwise stays in the stream.
-async fn peek_past_control_events(
-    stream: StreamingResult,
-    fails_on: impl Fn(&CompletionError) -> bool,
-) -> Result<StreamingResult, CompletionError> {
-    use futures::StreamExt as _;
-    let mut peekable = StreamingResultExt::peekable(stream);
-    let mut leading_control = Vec::new();
-    while leading_control.len() < MAX_LEADING_CONTROL_EVENTS
-        && matches!(peekable.peek().await, Some(Ok(event)) if event.chunk.is_none())
-    {
-        if let Some(event) = peekable.next().await {
-            leading_control.push(event);
-        }
-    }
-    if let Some(Err(error)) = peekable.peek().await {
-        if fails_on(error) {
-            return Err(error.clone());
-        }
-    }
-    Ok(if leading_control.is_empty() {
-        Box::pin(peekable)
-    } else {
-        Box::pin(futures::stream::iter(leading_control).chain(peekable))
-    })
 }
 
 impl InferenceProviderPool {
@@ -148,10 +103,19 @@ impl InferenceProviderPool {
                             provider.clone(),
                             request_hash.clone(),
                         );
-                        let primed = peek_past_control_events(stream, |error| {
-                            Self::classify_retry_decision(error).starts_with("retryable_")
+                        let (failed, primed) = peek_first_payload(stream, |next| match next {
+                            Some(Err(error))
+                                if Self::classify_retry_decision(error)
+                                    .starts_with("retryable_") =>
+                            {
+                                Some(error.clone())
+                            }
+                            _ => None,
                         })
-                        .await?;
+                        .await;
+                        if let Some(error) = failed {
+                            return Err(error);
+                        }
                         unclaimed.disarm();
                         Ok(primed)
                     }
@@ -188,7 +152,13 @@ impl InferenceProviderPool {
 
         let pending = route_limits::UnclaimedStream::new(provider, request_hash);
         let stream = pending.track(stream, self.clone());
-        let stream = peek_past_control_events(stream, |_| true).await?;
+        let (failed, stream) = peek_first_payload(stream, |next| {
+            next.and_then(|event| event.as_ref().err().cloned())
+        })
+        .await;
+        if let Some(error) = failed {
+            return Err(error);
+        }
         Ok(AttributedChatCompletionStream {
             stream,
             provider_attribution,

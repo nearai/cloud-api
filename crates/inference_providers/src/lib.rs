@@ -605,6 +605,44 @@ impl StreamingResultExt for StreamingResult {
     }
 }
 
+/// Upper bound on the leading SSE control events (keepalive comments, blank lines: events
+/// with no parsed chunk) consumed while peeking for the first parsed chunk. Real upstreams
+/// emit zero before the first data chunk; the cap stops a misbehaving one from stalling
+/// stream return or growing the stash unbounded (issue #701).
+pub const MAX_LEADING_CONTROL_EVENTS: usize = 32;
+
+/// Let `inspect` look at what follows the leading control events of `stream`, and return the
+/// whole stream.
+///
+/// The control events are consumed, then re-attached in order, since their raw bytes are
+/// part of the signed stream (issue #701). `inspect` gets the first parsed chunk, the first
+/// error or `None` at the end of the stream; past [`MAX_LEADING_CONTROL_EVENTS`] it gets the
+/// next control event.
+pub async fn peek_first_payload<R>(
+    stream: StreamingResult,
+    inspect: impl FnOnce(Option<&Result<SSEEvent, CompletionError>>) -> R,
+) -> (R, StreamingResult) {
+    let mut peekable = StreamingResultExt::peekable(stream);
+    let mut leading_control = Vec::new();
+    while leading_control.len() < MAX_LEADING_CONTROL_EVENTS
+        && matches!(peekable.peek().await, Some(Ok(event)) if event.chunk.is_none())
+    {
+        if let Some(event) = futures_util::StreamExt::next(&mut peekable).await {
+            leading_control.push(event);
+        }
+    }
+    let seen = inspect(peekable.peek().await);
+    let stream: StreamingResult = if leading_control.is_empty() {
+        Box::pin(peekable)
+    } else {
+        Box::pin(futures_util::StreamExt::chain(
+            futures_util::stream::iter(leading_control),
+            peekable,
+        ))
+    };
+    (seen, stream)
+}
+
 /// One discovery cycle's results for a provider (see
 /// [`InferenceProvider::apply_discovery`]).
 pub struct DiscoveryPush {

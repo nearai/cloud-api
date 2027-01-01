@@ -397,7 +397,7 @@ pub async fn image_generations(
         (status = 200, description = "Image edited successfully", body = ImageGenerationResponse),
         (status = 400, description = "Invalid request parameters (error.type: invalid_request_error)", body = ErrorResponse),
         (status = 401, description = "Invalid or missing API key", body = ErrorResponse),
-        (status = 404, description = "Model not found (error.type: not_found_error)", body = ErrorResponse),
+        (status = 404, description = "Model not found (error.type: invalid_request_error for a model that is not in the catalog, not_found_error when no provider has it)", body = ErrorResponse),
         (status = 413, description = "Payload too large", body = ErrorResponse),
         (status = 422, description = "The provider could not process the request (error.type: invalid_request_error)", body = ErrorResponse),
         (status = 429, description = "Rate limited or overloaded — retry with backoff. Check error.type: rate_limit_exceeded, rate_limit_error or service_overloaded.", body = ErrorResponse),
@@ -765,7 +765,7 @@ pub async fn image_edits(
             // Map error to appropriate status code and sanitized message
             let (status_code, error_type, message) = match &e {
                 inference_providers::ImageEditError::EditError(msg) => {
-                    // Check if it's a model not found error
+                    // The pool's own answer when no provider is registered for the model.
                     if msg.contains("not found") || msg.contains("does not exist") {
                         (
                             StatusCode::NOT_FOUND,

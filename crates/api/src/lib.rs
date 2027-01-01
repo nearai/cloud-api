@@ -1270,6 +1270,21 @@ mod tests {
 
         // Verify servers are not hardcoded (will be set dynamically on client)
         assert!(spec.servers.is_none() || spec.servers.as_ref().unwrap().is_empty());
+
+        // `///` on a route or schema is public text: keep implementation notes in `//`.
+        let text = serde_json::to_string(&spec).unwrap().to_lowercase();
+        let internal: Vec<&str> = text
+            .split('"')
+            .filter(|part| {
+                ["admin", "/internal", "::", ".rs`"]
+                    .iter()
+                    .any(|word| part.contains(word))
+            })
+            .collect();
+        assert!(
+            internal.is_empty(),
+            "internal text in the public API spec: {internal:?}"
+        );
     }
 
     #[test]

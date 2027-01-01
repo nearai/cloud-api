@@ -51,12 +51,9 @@ pub enum MessageContentPart {
     Text {
         text: String,
         /// Anthropic prompt-caching breakpoint (`{"type":"ephemeral"}`), forwarded
-        /// verbatim (#666). Without this field serde drops the breakpoint at
-        /// deserialization, so it never survives the re-serialize in
-        /// `From<Message> for ChatMessage` to reach the Anthropic converter.
-        /// Stripped before any non-Anthropic upstream sees it (see
-        /// `inference_providers::strip_cache_control`). Omitted on the wire when
-        /// absent so the common (uncached) request is byte-identical to before.
+        /// unchanged to Anthropic models and ignored for other providers.
+        // Without this field serde drops the breakpoint before the Anthropic converter.
+        // `inference_providers::strip_cache_control` removes it for other upstreams.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cache_control: Option<serde_json::Value>,
     },
@@ -243,21 +240,17 @@ pub struct Message {
     pub tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
-    /// Reasoning the model produced on a *previous* assistant turn, echoed
-    /// back by the client. Thinking models continue their own chain of
-    /// thought across tool calls only when this reaches the engine; without
-    /// the field serde silently dropped it, so the model re-reasoned from
-    /// scratch after every tool result. Forwarded verbatim to self-hosted and
-    /// attested OpenAI-compatible engines; stripped for strict external
-    /// upstreams (see `inference_providers::strip_reasoning_content`).
+    /// Reasoning the model produced on a *previous* assistant turn, sent back
+    /// by the client. Thinking models continue their chain of thought across
+    /// tool calls only when it is included. Not forwarded to providers that
+    /// reject it.
+    // `inference_providers::strip_reasoning_content` removes it for those upstreams.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
-    /// OpenRouter-dialect spelling of the same field. Accepted on input and
-    /// folded into `reasoning_content` at conversion (see
-    /// [`Message::prior_reasoning`]); a sibling field rather than a serde
-    /// alias so a message carrying both spellings — which our own responses
-    /// may emit — stays valid instead of failing as a duplicate field. Never
-    /// emitted.
+    /// OpenRouter spelling of `reasoning_content`. Accepted on input and
+    /// treated as the same field.
+    // A sibling field, not a serde alias, so a message carrying both spellings stays
+    // valid instead of failing as a duplicate field (`Message::prior_reasoning`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
 }
@@ -1927,15 +1920,10 @@ pub struct ModelMetadata {
     #[serde(rename = "successorModelId", skip_serializing_if = "Option::is_none")]
     pub successor_model_id: Option<String>,
     /// OpenRouter `openrouter.slug` override (lowercase `author/slug`). Omitted
-    /// when unset. On public `GET /v1/models` this surfaces as the nested
-    /// `openrouter: { slug }` object; the admin view exposes the raw value.
+    /// when unset. `GET /v1/models` returns it as the nested
+    /// `openrouter: { slug }` object.
     #[serde(rename = "openrouterSlug", skip_serializing_if = "Option::is_none")]
     pub openrouter_slug: Option<String>,
-    /// Whether the model is listed. An unlisted model is left out of the
-    /// public model catalogs and only organizations that hold a grant may
-    /// use it. Set on admin views only; the public catalog endpoints omit it.
-    #[serde(rename = "isListed", skip_serializing_if = "Option::is_none")]
-    pub is_listed: Option<bool>,
 }
 
 /// Full pricing snapshot. `cacheReadCostPerToken` is omitted when cache

@@ -1886,7 +1886,9 @@ fn image_edit_errors_carry_the_type_of_their_status() {
             "Model not found",
         ),
         (http(429), 429, "rate_limit_error", "Rate limit exceeded"),
-        (http(422), 422, "server_error", "Image edit failed"),
+        (http(413), 413, "invalid_request_error", "Image edit failed"),
+        (http(415), 415, "invalid_request_error", "Image edit failed"),
+        (http(422), 422, "invalid_request_error", "Image edit failed"),
         (http(503), 503, "server_error", "Image edit failed"),
         (
             ImageEditError::EditError("boom".to_string()),

@@ -373,12 +373,18 @@ impl InferenceProviderPool {
                         .image_edit(params, request_hash)
                         .await
                         .map_err(|e| match e {
-                            // Our own credential problem on one provider: a plain failure,
-                            // so the next provider is tried.
+                            // A credential problem of ours, or a provider without this model or
+                            // route: plain failures, so the next provider is tried. The texts are
+                            // fixed because the route and the retry rules read them.
                             ImageEditError::HttpError {
                                 status_code: 401 | 403 | 407,
                                 ..
-                            } => CompletionError::CompletionError(e.to_string()),
+                            } => CompletionError::CompletionError(
+                                "provider refused our credentials".to_string(),
+                            ),
+                            ImageEditError::HttpError {
+                                status_code: 404, ..
+                            } => CompletionError::CompletionError("model not found".to_string()),
                             ImageEditError::HttpError {
                                 status_code,
                                 message,

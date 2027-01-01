@@ -595,7 +595,7 @@ async fn a_failed_image_edit_answers_by_the_providers_status() {
         .set_retry_initial_delay(std::time::Duration::from_millis(1));
     let error = |status_code| ImageEditError::HttpError {
         status_code,
-        message: json!({"error": {"message": "size unsupported, see http://10.0.0.1:8000/x"}})
+        message: json!({"error": {"message": "size not found, see http://10.0.0.1:8000/x"}})
             .to_string(),
     };
     let tries = || {
@@ -607,14 +607,14 @@ async fn a_failed_image_edit_answers_by_the_providers_status() {
             .count()
     };
     let upstream =
-        format!("Provider failed for model '{IMAGE}': size unsupported, see [URL_REDACTED]");
+        format!("Provider failed for model '{IMAGE}': size not found, see [URL_REDACTED]");
     let failed = "Image edit failed";
 
     for (sent, status, error_type, message, expected_tries) in [
         (400, 400, "invalid_request_error", upstream.as_str(), 1),
         (413, 413, "invalid_request_error", upstream.as_str(), 1),
         (422, 422, "invalid_request_error", upstream.as_str(), 1),
-        (404, 404, "not_found_error", upstream.as_str(), 1),
+        (404, 404, "not_found_error", "Model not found", 1),
         (429, 429, "rate_limit_error", upstream.as_str(), 4),
         (503, 500, "server_error", failed, 4),
         (401, 500, "server_error", failed, 1),
@@ -648,8 +648,35 @@ async fn a_failed_image_edit_answers_by_the_providers_status() {
         assert_eq!(tries() - before, 2, "{sent}");
     }
 
-    // Seven failed requests and two served ones, each with one final.
-    let records = stack.published_exactly(9).await;
+    // With a second provider, a missing model or refused credentials move on to it; a request
+    // the provider calls wrong does not.
+    let second = Arc::new(MockProvider::new_accept_all());
+    stack
+        .pool
+        .register_providers(vec![
+            (IMAGE.to_string(), provider_as_trait(&stack.provider)),
+            (IMAGE.to_string(), provider_as_trait(&second)),
+        ])
+        .await;
+    for (sent, expected_tries) in [(404, 2), (401, 2), (400, 1)] {
+        for provider in [&stack.provider, &second] {
+            provider.set_image_edit_errors(vec![error(sent); 8]).await;
+        }
+        let all_tries = || {
+            tries()
+                + second
+                    .tracing_calls()
+                    .iter()
+                    .filter(|call| call.operation == "image_edit")
+                    .count()
+        };
+        let before = all_tries();
+        ImageEdit.send(&stack, &key).await;
+        assert_eq!(all_tries() - before, expected_tries, "{sent}");
+    }
+
+    // Ten failed requests and two served ones, each with one final.
+    let records = stack.published_exactly(12).await;
     let billed: Vec<_> = records
         .iter()
         .filter(|record| record["payload"]["status"] == "ok")

@@ -4,7 +4,7 @@
 //! The server has no database: everything it reads comes from cloud-platform.
 
 use crate::common::{test_config, E2E_QWEN_MODEL_NAME};
-use crate::cp::{key, CatalogModelFixture, GrantFixture, MockCp};
+use crate::cp::{default_runtime_config, key, CatalogModelFixture, GrantFixture, MockCp};
 use api::cloud_platform::CloudPlatform;
 use api::middleware::authorize::AuthorizeConfig;
 use cp_client::{CpClient, CpClientConfig};
@@ -84,6 +84,20 @@ pub struct Stack {
 impl Stack {
     pub async fn start() -> Self {
         Self::start_with(StackOptions::default()).await
+    }
+
+    /// [`Self::start`] with the short admit limits a service has by default, for a test in
+    /// which the platform answers too slowly.
+    pub async fn start_with_short_admit_limits() -> Self {
+        let options = StackOptions::default();
+        let cp = MockCp::start().await;
+        let mut doc = default_runtime_config();
+        doc["client"]["admit_attempt_timeout_ms"] = 100.into();
+        doc["client"]["admit_total_budget_ms"] = 300.into();
+        cp.runtime_config.serve(doc);
+        cp.catalog(&options.models).await;
+        cp.accept_signature_writes().await;
+        Self::build(cp, options).await
     }
 
     pub async fn start_with(options: StackOptions) -> Self {

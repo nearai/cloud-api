@@ -128,7 +128,7 @@ async fn a_platform_outage_is_503_never_401() {
 
 #[tokio::test]
 async fn a_platform_that_answers_too_slowly_is_503_and_fails_closed() {
-    let stack = Stack::start().await;
+    let stack = Stack::start_with_short_admit_limits().await;
     let slow = key("slow");
     stack
         .cp

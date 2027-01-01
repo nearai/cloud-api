@@ -18,8 +18,8 @@ covers the last observed output remains authoritative, including when the
 client disconnects before the terminal marker.
 
 A missing provider response ID does not discard observed usage. Such records
-are keyed by the request id, like every usage record, and leave the provider
-request ID absent.
+are keyed by the request id, as any request's record is, and leave the
+provider request ID absent.
 A stream with no response ID, output text or provider usage creates no record
 of its own. If the client dropped it after dispatch, the request's final bills
 the input estimate.

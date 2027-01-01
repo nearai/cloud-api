@@ -11,7 +11,9 @@
 //! the genuine backend is pinned and the returned client keeps serving on the
 //! connection that carried the report.
 
+use super::discovery::{backend_probe, ChannelBinding, PoolBackendVerifier};
 use super::*;
+use crate::attestation::BackendAttestationVerifier;
 use crate::attestation::{
     AttestationVerificationError, ReportDataVerifier, StrictBoundReportDataVerifier,
     VerifiedAttestation,

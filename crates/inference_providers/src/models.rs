@@ -1418,6 +1418,9 @@ pub enum ImageEditError {
     EditError(String),
     #[error("HTTP error {status_code}: {message}")]
     HttpError { status_code: u16, message: String },
+    /// The attempt ran past our own bound; no provider answered with a status.
+    #[error("Image edit timed out")]
+    Timeout,
 }
 
 // ========== Rerank Models ==========

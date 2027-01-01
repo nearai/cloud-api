@@ -372,7 +372,34 @@ impl InferenceProviderPool {
                     provider
                         .image_edit(params, request_hash)
                         .await
-                        .map_err(|e| CompletionError::CompletionError(e.to_string()))
+                        .map_err(|e| match e {
+                            // Our own credential problem on one provider: a plain failure, so
+                            // the next provider is tried.
+                            ImageEditError::HttpError {
+                                status_code: 401 | 403 | 407,
+                                ..
+                            } => CompletionError::CompletionError(
+                                "provider refused our credentials".to_string(),
+                            ),
+                            // A provider without this model or route, whatever its text says:
+                            // `is_model_not_found_error` moves on to the next provider.
+                            ImageEditError::HttpError {
+                                status_code: 404, ..
+                            } => CompletionError::HttpError {
+                                status_code: 404,
+                                message: "model not found".to_string(),
+                                is_external: false,
+                            },
+                            ImageEditError::HttpError {
+                                status_code,
+                                message,
+                            } => CompletionError::HttpError {
+                                status_code,
+                                message: inference_providers::extract_error_message(&message),
+                                is_external: false,
+                            },
+                            other => CompletionError::CompletionError(other.to_string()),
+                        })
                 }
             })
             .await
@@ -392,12 +419,7 @@ impl InferenceProviderPool {
                     status_code,
                     message,
                 },
-                CompletionError::Timeout {
-                    timeout_seconds, ..
-                } => ImageEditError::HttpError {
-                    status_code: 504,
-                    message: route_limits::timeout_message(timeout_seconds),
-                },
+                CompletionError::Timeout { .. } => ImageEditError::Timeout,
                 other => ImageEditError::EditError(other.to_string()),
             })?;
         let response = served.value;

@@ -1009,6 +1009,16 @@ pub enum StreamChunk {
     Text(CompletionChunk),
 }
 
+impl StreamChunk {
+    /// The completion's id, as the provider sent it.
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Chat(chunk) => &chunk.id,
+            Self::Text(chunk) => &chunk.id,
+        }
+    }
+}
+
 /// Complete (non-streaming) chat completion response (matches OpenAI format)
 ///
 /// Represents the full response from a non-streaming chat completion request.

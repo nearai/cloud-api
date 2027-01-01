@@ -233,6 +233,9 @@ impl ToolCall {
     }
 }
 
+/// The comment a [`ResponseTemplate::with_leading_keepalive`] stream starts with.
+const KEEPALIVE: &[u8] = b": keep-alive\n\n";
+
 /// Template for generating responses
 #[derive(Clone)]
 pub struct ResponseTemplate {
@@ -245,6 +248,8 @@ pub struct ResponseTemplate {
     reasoning_content: Option<String>,
     /// Simulate an upstream stream error after N chunks.
     stream_error_after_chunks: Option<(usize, CompletionError)>,
+    /// Start a stream with a keep-alive comment: an event with no parsed chunk.
+    leading_keepalive: bool,
     usage_omitted: bool,
     /// Tool calls to include in the response
     tool_calls: Option<Vec<ToolCall>>,
@@ -266,6 +271,7 @@ impl ResponseTemplate {
             stream_pause: None,
             reasoning_content: None,
             stream_error_after_chunks: None,
+            leading_keepalive: false,
             usage_omitted: false,
             tool_calls: None,
             cache_tokens: None,
@@ -359,6 +365,12 @@ impl ResponseTemplate {
     /// Simulate an upstream stream error after N chunks
     pub fn with_stream_error_after(mut self, chunks: usize, error: CompletionError) -> Self {
         self.stream_error_after_chunks = Some((chunks, error));
+        self
+    }
+
+    /// See `leading_keepalive`.
+    pub fn with_leading_keepalive(mut self) -> Self {
+        self.leading_keepalive = true;
         self
     }
 
@@ -1806,6 +1818,9 @@ impl crate::InferenceProvider for MockProvider {
         let chat_id_opt = chunks.first().map(|c| c.id.clone());
         if let Some(chat_id) = chat_id_opt {
             let mut accumulated: Vec<u8> = Vec::new();
+            if response_template.leading_keepalive {
+                accumulated.extend_from_slice(KEEPALIVE);
+            }
             for chunk in &chunks {
                 accumulated.extend_from_slice(&Self::mock_chunk_wire_bytes(chunk)?);
             }
@@ -1843,6 +1858,15 @@ impl crate::InferenceProvider for MockProvider {
                 }))
                 .chain(stream_error.into_iter().map(Err)),
         );
+
+        let keepalive = response_template.leading_keepalive.then(|| {
+            Ok(SSEEvent {
+                raw_bytes: Bytes::from_static(KEEPALIVE),
+                chunk: None,
+                raw_passthrough: true,
+            })
+        });
+        let stream = futures_util::StreamExt::chain(stream::iter(keepalive), stream);
 
         if let Some((paused_at, gate)) = response_template.stream_pause.clone() {
             use futures_util::StreamExt as _;

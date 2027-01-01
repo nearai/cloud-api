@@ -1662,87 +1662,101 @@ async fn test_streaming_chat_id_mapping_available_immediately() {
 
 #[tokio::test]
 async fn test_first_stream_error_is_returned_before_stream() {
-    use inference_providers::mock::MockProvider;
+    use futures::StreamExt;
+    use inference_providers::mock::{MockProvider, RequestMatcher, ResponseTemplate};
+    use inference_providers::ProviderTier;
 
-    // Given
-    let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
-    let mock_provider = Arc::new(MockProvider::new());
-    let model_id = "Qwen/Qwen3-30B-A3B-Instruct-2507".to_string();
-    mock_provider
-        .set_stream_error_override(Some(CompletionError::HttpError {
-            status_code: 400,
-            message: "Grammar error: unsupported schema keyword".to_string(),
-            is_external: true,
-        }))
-        .await;
-    pool.register_provider(model_id.clone(), mock_provider.clone())
-        .await;
-    let params = inference_providers::ChatCompletionParams {
-        routing: Default::default(),
-        request_priority: 0,
-        model: model_id,
-        messages: vec![inference_providers::ChatMessage {
-            reasoning_content: None,
-            role: inference_providers::MessageRole::User,
-            content: Some(serde_json::Value::String("Hello".to_string())),
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
-        }],
-        max_tokens: None,
-        temperature: None,
-        top_p: None,
-        stop: None,
-        stream: Some(true),
-        tools: None,
-        max_completion_tokens: None,
-        n: None,
-        frequency_penalty: None,
-        presence_penalty: None,
-        logit_bias: None,
-        logprobs: None,
-        top_logprobs: None,
-        user: None,
-        seed: None,
-        tool_choice: None,
-        parallel_tool_calls: None,
-        metadata: None,
-        store: None,
-        stream_options: None,
-        service_tier: None,
-        modalities: None,
-        original_request: None,
-        upstream_cache_salt: None,
-        raw_body: None,
-        extra: std::collections::HashMap::new(),
-    };
+    let model_id = "Qwen/Qwen3-30B-A3B-Instruct-2507";
+    const MESSAGE: &str = "Grammar error: unsupported schema keyword";
+    // (keep-alive before it, first error of the primary, error the caller gets)
+    let cases = [
+        (false, Some(400), Some(400)),
+        (true, Some(400), Some(400)),
+        // Retryable: the fallback serves instead.
+        (false, Some(503), None),
+        (true, Some(503), None),
+        (true, None, None),
+    ];
 
-    // When
-    let result = pool
-        .chat_completion_stream(
-            params,
-            "test-request-hash".to_string(),
-            ChatRoutingHints::default(),
-        )
-        .await;
-
-    // Then
-    match result {
-        Err(CompletionError::HttpError {
-            status_code,
-            message,
-            is_external,
-        }) => {
-            assert_eq!(status_code, 400);
-            assert_eq!(message, "Grammar error: unsupported schema keyword");
-            assert!(is_external);
+    for case @ (keepalive, error, expected) in cases {
+        // Given
+        let pool = InferenceProviderPool::new(None, ExternalProvidersConfig::default());
+        let primary = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Near));
+        let mut template = ResponseTemplate::new("from primary");
+        if keepalive {
+            template = template.with_leading_keepalive();
         }
-        Err(other) => panic!("Expected HttpError, got {other:?}"),
-        Ok(_) => panic!("Expected the pool to return the first stream error"),
+        if let Some(status_code) = error {
+            template = template.with_stream_error_after(
+                0,
+                CompletionError::HttpError {
+                    status_code,
+                    message: MESSAGE.to_string(),
+                    is_external: true,
+                },
+            );
+        }
+        primary
+            .when(RequestMatcher::Any)
+            .respond_with(template)
+            .await;
+        let fallback = Arc::new(MockProvider::new_accept_all().with_tier(ProviderTier::Attested3p));
+        pool.provider_mappings
+            .write()
+            .await
+            .model_to_providers
+            .insert(
+                model_id.to_string(),
+                vec![
+                    primary.clone() as Arc<InferenceProviderTrait>,
+                    fallback.clone() as Arc<InferenceProviderTrait>,
+                ],
+            );
+        let mut params = fallback_params(model_id);
+        params.stream = Some(true);
+
+        // When
+        let result = pool
+            .chat_completion_stream(
+                params,
+                "test-request-hash".to_string(),
+                ChatRoutingHints::default(),
+            )
+            .await;
+
+        // Then
+        match (result, expected) {
+            (
+                Err(CompletionError::HttpError {
+                    status_code,
+                    message,
+                    is_external,
+                }),
+                Some(expected),
+            ) => {
+                assert_eq!(status_code, expected, "{case:?}");
+                assert_eq!(message, MESSAGE, "{case:?}");
+                assert!(is_external, "{case:?}");
+            }
+            (Ok(stream), None) => {
+                let events: Vec<_> = stream.collect().await;
+                let first = events[0].as_ref().expect("stream starts cleanly");
+                // The keep-alive is part of the signed bytes, so it stays in front.
+                assert_eq!(
+                    first.raw_bytes.starts_with(b": keep-alive"),
+                    error.is_none(),
+                    "{case:?}"
+                );
+                assert_eq!(fallback.last_chat_params().await.is_some(), error.is_some());
+            }
+            (result, _) => panic!("{case:?}: {:?}", result.err()),
+        }
+        // No chat ID was promoted, so a failed attempt releases only its pending request.
+        if error.is_some() {
+            assert_eq!(primary.pinned_chat_ids(), vec![String::new()], "{case:?}");
+            assert!(primary.unpinned_chat_ids().is_empty(), "{case:?}");
+        }
     }
-    // No chat ID was promoted, so release only the pending request.
-    assert_eq!(mock_provider.pinned_chat_ids(), vec![String::new()]);
-    assert!(mock_provider.unpinned_chat_ids().is_empty());
 }
 
 // ==================== Provider Tests ====================

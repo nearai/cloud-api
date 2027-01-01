@@ -350,39 +350,20 @@ pub(super) async fn completions_inner(
             .await
         {
             Ok(stream) => {
-                // Peek the first data chunk to surface the Inference-Id
-                // header, consuming any leading control events. This route
-                // reshapes chat chunks into text-completion format, so
-                // control lines are never forwarded (no byte passthrough
-                // here by design) and the consumed events can be discarded.
-                // Bounded so a keepalive-only upstream can't stall the
-                // response: past the cap we proceed without an Inference-Id.
-                let mut peekable_stream = Box::pin(stream.peekable());
-                let mut control_skipped = 0usize;
-                let mut stream_chat_id: Option<String> = None;
-                let first_chunk = loop {
-                    let is_control = match peekable_stream.as_mut().peek().await {
-                        Some(Ok(event)) => {
-                            if let Some(chunk) = &event.chunk {
-                                stream_chat_id = Some(match chunk {
-                                    inference_providers::StreamChunk::Chat(c) => c.id.clone(),
-                                    inference_providers::StreamChunk::Text(c) => c.id.clone(),
-                                })
-                                .filter(|id| !id.is_empty());
-                                break Some(());
-                            }
-                            true
-                        }
-                        _ => break None,
-                    };
-                    if is_control {
-                        if control_skipped >= MAX_LEADING_CONTROL_EVENTS {
-                            break None;
-                        }
-                        control_skipped += 1;
-                        peekable_stream.next().await;
-                    }
-                };
+                // Peek the first data chunk to surface the Inference-Id header. This
+                // route reshapes chat chunks into text-completion format, so the
+                // leading control events are dropped below with every other one.
+                let (first_chunk, event_stream) =
+                    inference_providers::peek_first_payload(stream, |next| {
+                        let chunk = next?.as_ref().ok()?.chunk.as_ref()?;
+                        Some(
+                            Some(chunk.id())
+                                .filter(|id| !id.is_empty())
+                                .map(str::to_string),
+                        )
+                    })
+                    .await;
+                let stream_chat_id: Option<String> = first_chunk.clone().flatten();
 
                 let inference_id = request_usage_id;
                 if first_chunk.is_none() {
@@ -428,7 +409,7 @@ pub(super) async fn completions_inner(
                 let public_signature_chat_id_for_chunks = public_signature_chat_id.clone();
                 let stream_error_count_for_chunks = stream_error_count.clone();
 
-                let byte_stream = peekable_stream
+                let byte_stream = event_stream
                     .filter_map(move |result| {
                         let model_for_err = model_for_err.clone();
                         let pending_warning = pending_warning.clone();

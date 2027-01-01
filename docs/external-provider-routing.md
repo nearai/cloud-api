@@ -38,9 +38,12 @@ Caller fields outside the mandatory configuration retain their existing
 semantics. For example, `provider.ignore` can exclude all allowed providers and
 cause a request to fail; it cannot widen the permitted set or disable ZDR.
 
+Deploy support to every serving replica before enabling a model that requires
+this policy: older binaries ignore unknown configuration fields. Verify both
+streaming and non-streaming requests with conflicting caller preferences. Apply
+the policy to every provider configuration serving the model.
+
 OpenRouter's [`zdr` filter](https://openrouter.ai/docs/guides/features/zdr)
 restricts inference routing to eligible endpoints and fails if none are available.
 It does not describe Cloud API conversation storage or separate plugin/tool
 retention policies.
-
-Apply the policy to every provider configuration serving the model.

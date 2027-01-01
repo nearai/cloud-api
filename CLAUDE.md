@@ -4,7 +4,7 @@
 
 Keep contributions, including those prepared with AI agents, focused on the change and how it was tested. Before publishing, review all content and remove any confidential or sensitive information.
 
-Guidance for Claude Code and other agents working in this repository. Topic rules live in `.claude/rules/` and load automatically when you work on matching files; review criteria live in `REVIEW.md`.
+Guidance for Claude Code and other agents working in this repository. Topic rules live in `.claude/rules/` and load automatically when you work on matching files; each rule has one home, and other files point to it; review criteria live in `REVIEW.md`.
 
 ## Privacy comes first
 
@@ -45,7 +45,7 @@ A usage record carries no signature, so a failed write (timeout, 5xx, open break
 A client that goes away after the provider was sent its request is billed for what the provider charges, so cancelling is never free provider work. A cancel the provider never saw, and a provider that failed without a byte, cost it nothing and are not billed.
 
 - Dispatch marker: the provider pool marks the request's usage (`usage_sink::mark_dispatched`) just before each provider request goes out. For chat, text, image generation, image edit, audio transcription and System One, a client that leaves before that mark stops the request (the task is aborted) and it ends `not_billed`; nothing reached the provider. Embeddings, rerank, score and the other routes never mark dispatch and run to their end.
-- How a stream cut short after dispatch is billed: `docs/billing/stream-usage-estimates.md`.
+- How a stream cut short after dispatch is billed: `docs/billing/stream-usage-estimates.md`. Images and audio bill by count and seconds, have no token estimate, and are billed only for the usage their provider reports.
 - One final per request: it is built under the request's lock (`RequestUsage`), so a cancel and a completion that race cannot both bill; whichever builds it first wins and the other is refused. The final also releases the reservation. The ledger must accept a final that bills input tokens only and no output, with `billing_basis: input_only` and `model_id` = the catalog name of the model (the stream's own model name), as for measured usage. The events crate has no `estimated` basis: a stream's byte estimate is recorded as `actual`.
 
 ## API documentation

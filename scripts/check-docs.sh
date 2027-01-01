@@ -16,7 +16,7 @@ limits='
 90 .github/pr-review/need.md
 90 .github/pr-review/simplicity.md
 170 .github/pull_request_template.md
-970 CLAUDE.md
+1010 CLAUDE.md
 590 README.md
 670 REVIEW.md
 120 crates/api/tests/fixtures/audio/README.md
@@ -26,7 +26,7 @@ limits='
 800 docs/anthropic-messages-signatures.md
 890 docs/billing/stream-usage-estimates.md
 230 docs/chutes-public-key-routing.md
-260 docs/external-provider-routing.md
+310 docs/external-provider-routing.md
 1990 docs/jev-systemone.md
 2300 docs/local-development.md
 490 docs/model-pricing-notices.md

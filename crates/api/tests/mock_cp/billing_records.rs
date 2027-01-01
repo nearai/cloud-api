@@ -29,6 +29,31 @@ const IMAGE: &str = "Qwen/Qwen-Image-2512";
 const PRIVACY: &str = "openai/privacy-filter";
 const AUDIO: &str = "billing-records/Whisper";
 const DECISIONS: &str = "typesafe/billing-records";
+const ANTHROPIC: &str = "anthropic/billing-records";
+
+/// A provider of [`ANTHROPIC`] that answers a native, non-streamed message.
+async fn register_anthropic(stack: &Stack) {
+    let provider = MockProvider::new_accept_all().with_anthropic_raw_handler(|_| {
+        let body = json!({"id": "msg_billing", "type": "message", "role": "assistant",
+            "model": ANTHROPIC, "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "ok"}],
+            "usage": {"input_tokens": 4, "output_tokens": 2}});
+        inference_providers::AnthropicRawResponse {
+            status: axum::http::StatusCode::OK,
+            headers: Default::default(),
+            body: Box::pin(futures::stream::iter([Ok(bytes::Bytes::from(
+                body.to_string(),
+            ))])),
+        }
+    });
+    stack
+        .pool
+        .register_provider(
+            ANTHROPIC.to_string(),
+            provider_as_trait(&Arc::new(provider)),
+        )
+        .await;
+}
 
 fn provider_as_trait(
     provider: &Arc<MockProvider>,
@@ -44,10 +69,12 @@ async fn stack_with(extra: Vec<CatalogModelFixture>) -> Stack {
         CatalogModelFixture::listed(IMAGE, 0, 0),
         CatalogModelFixture::listed(PRIVACY, 1_000_000, 0),
         CatalogModelFixture::listed(AUDIO, 1_000_000, 0),
+        CatalogModelFixture::listed(ANTHROPIC, 1_000_000, 0).anthropic_backend(),
     ];
     models.extend(extra);
     let stack = Stack::start_with(StackOptions {
         models,
+        enable_anthropic_messages: true,
         ..StackOptions::default()
     })
     .await;
@@ -55,6 +82,7 @@ async fn stack_with(extra: Vec<CatalogModelFixture>) -> Stack {
         .pool
         .register_provider(AUDIO.to_string(), provider_as_trait(&stack.provider))
         .await;
+    register_anthropic(&stack).await;
     stack
 }
 
@@ -82,12 +110,13 @@ enum Route {
     Score,
     PrivacyClassify,
     PrivacyRedact,
+    AnthropicMessages,
 }
 
 use Route::*;
 
 /// Every route that records its usage before it answers.
-const RECORDS_FIRST: [Route; 8] = [
+const RECORDS_FIRST: [Route; 9] = [
     ImageGeneration,
     ImageEdit,
     Score,
@@ -96,6 +125,7 @@ const RECORDS_FIRST: [Route; 8] = [
     Audio,
     Rerank,
     Embeddings,
+    AnthropicMessages,
 ];
 
 impl Route {
@@ -170,6 +200,12 @@ impl Route {
                 "/v1/privacy/redact",
                 json!({"model": PRIVACY, "input": "Email alice@example.com please"}),
             ),
+            AnthropicMessages => json_post(
+                "/v1/messages",
+                json!({"model": ANTHROPIC, "max_tokens": 64,
+                        "messages": [{"role": "user", "content": "hi"}]}),
+            )
+            .add_header("anthropic-version", "2023-06-01"),
         };
         // Every route costs the platform one admission call and nothing after it.
         stack.admitted_once(request).await
@@ -477,6 +513,13 @@ async fn a_record_refused_twice_fails_the_route() {
             response.text()
         );
         crate::request_id::assert_request_id_headers(&response);
+        if route == AnthropicMessages {
+            assert_eq!(
+                response.json::<Value>(),
+                json!({"type": "error",
+                    "error": {"type": "api_error", "message": "Failed to record usage"}})
+            );
+        }
         let now = stack.usage_offers();
         assert_eq!(now - attempts, 2, "{route:?} retries once");
         attempts = now;
@@ -810,7 +853,10 @@ async fn a_pre_response_route_delivers_when_its_publish_outlasts_its_limit() {
     let stack = Stack::start_with(StackOptions {
         models: [IMAGE, RERANKER, EMBEDDING, AUDIO]
             .map(|model| CatalogModelFixture::listed(model, 0, 0))
-            .to_vec(),
+            .into_iter()
+            .chain([CatalogModelFixture::listed(ANTHROPIC, 0, 0).anthropic_backend()])
+            .collect(),
+        enable_anthropic_messages: true,
         usage_recording_limit: std::time::Duration::from_millis(300),
         ..StackOptions::default()
     })
@@ -819,10 +865,17 @@ async fn a_pre_response_route_delivers_when_its_publish_outlasts_its_limit() {
         .pool
         .register_provider(AUDIO.to_string(), provider_as_trait(&stack.provider))
         .await;
+    register_anthropic(&stack).await;
     let (key, _) = stack.tenant("slowtopic").await;
     // Longer than that limit, shorter than one topic call's own bound.
     stack.usage.delay_ms.store(1_200, Ordering::SeqCst);
-    let routes = [ImageGeneration, Rerank, Embeddings, Audio];
+    let routes = [
+        ImageGeneration,
+        Rerank,
+        Embeddings,
+        Audio,
+        AnthropicMessages,
+    ];
     let mut ids = Vec::new();
     for route in routes {
         let response = route.send(&stack, &key).await;

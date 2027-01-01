@@ -1,0 +1,876 @@
+use super::discovery::{record_backend_key_divergence, DiscoveryOutcome};
+use super::verifier::PoolBackendVerifier;
+use super::*;
+use inference_providers::nearai;
+
+impl InferenceProviderPool {
+    /// Load (or refresh) a set of inference_url models into the provider pool.
+    ///
+    /// Reuses the existing provider (and its warm TLS connections) for each model
+    /// whose inference_url hasn't changed since last load; creates new providers
+    /// only for models whose URL changed or that are new.
+    ///
+    /// The `partial` flag controls whether this is a merge or a replace.
+    /// Pass `partial = true` from the admin PATCH path to upsert only the
+    /// provided models without evicting untouched entries.  Pass
+    /// `partial = false` from the periodic sync / startup paths to replace
+    /// the URL-provider cache wholesale and prune stale entries.
+    pub async fn load_inference_url_models(
+        &self,
+        models: Vec<(String, String, Option<u32>)>,
+        partial: bool,
+    ) {
+        if models.is_empty() {
+            return;
+        }
+
+        let api_key = self.api_key.clone();
+        let pool_load_state = self.provider_load_state.clone();
+
+        // Check which models can reuse their existing provider (URL unchanged)
+        let existing_cache = self.inference_url_providers.read().await;
+        let mut reused: Vec<(String, String, Arc<InferenceProviderTrait>)> = Vec::new();
+        let mut needs_creation: Vec<(String, String, Option<u32>)> = Vec::new();
+
+        for (model_name, url, context_length) in &models {
+            if let Some(existing) = existing_cache.get(url) {
+                // Keep the declared capacity fresh on reuse too — an admin
+                // PATCH that only changes context numbers (same URLs) must
+                // take effect without provider recreation.
+                if let Some(ctx) = context_length {
+                    let ptr = Arc::as_ptr(existing) as *const () as usize;
+                    let mut states = pool_load_state.write().unwrap_or_else(|e| e.into_inner());
+                    states.entry(ptr).or_default().max_context_tokens = Some(*ctx);
+                }
+                reused.push((model_name.clone(), url.clone(), existing.clone()));
+            } else {
+                needs_creation.push((model_name.clone(), url.clone(), *context_length));
+            }
+        }
+        drop(existing_cache);
+
+        if !needs_creation.is_empty() {
+            info!(
+                new = needs_creation.len(),
+                reused = reused.len(),
+                "Creating new providers for changed/new inference URLs"
+            );
+        }
+
+        // Phase 1: Create providers for new/changed URLs, probe attestation, and verify.
+        // Discovery uses rotation SNI (model-proxy PR #27): fetch the healthy
+        // backend count, then fan out one fresh-TCP call per backend index.
+        // One cycle = full coverage. The serving provider shares the per-URL
+        // `FingerprintState` with discovery, so every pin propagates.
+        let verifier = self.attestation_verifier.clone();
+        let tls_roots = self.tls_roots.clone();
+        let metrics_service = self.metrics_service.get().cloned();
+        let metrics_sink = self.metrics_service.clone();
+        let endpoint_futures: Vec<_> = needs_creation
+            .iter()
+            .map(|(model_name, url, context_length)| {
+                let model_name = model_name.clone();
+                let url = url.clone();
+                let context_length = *context_length;
+                let api_key = api_key.clone();
+                let verifier = verifier.clone();
+                let tls_roots = tls_roots.clone();
+                let pool_load_state = pool_load_state.clone();
+                let metrics_service = metrics_service.clone();
+                let metrics_sink = metrics_sink.clone();
+                async move {
+                    let state =
+                        Arc::new(std::sync::RwLock::new(FingerprintState::Bootstrap));
+
+                    let outcome = Self::discover_model(
+                        &url,
+                        &model_name,
+                        state.clone(),
+                        &tls_roots,
+                        &verifier,
+                        metrics_service.as_deref(),
+                    )
+                    .await;
+                    record_backend_key_divergence(
+                        metrics_service.as_deref(),
+                        &model_name,
+                        &outcome,
+                    );
+
+                    // Serving provider with inline backend verification.
+                    // Bucket clients are created lazily: on first use, the verifier
+                    // connects to a backend, verifies attestation, and pins the
+                    // fingerprint. This eliminates failures from undiscovered backends.
+                    let backend_verifier = Arc::new(PoolBackendVerifier {
+                        api_key: api_key.clone(),
+                        model_name: model_name.clone(),
+                        tls_roots: tls_roots.clone(),
+                        attestation_verifier: verifier.clone(),
+                        fingerprint_state: state.clone(),
+                        metrics_service: metrics_sink,
+                    });
+                    let serving_provider =
+                        Arc::new(nearai::Provider::new_with_verifier(
+                            nearai::Config::new(url.clone(), api_key.clone(), None),
+                            state.clone(),
+                            backend_verifier,
+                        ));
+
+                    // Seed the provider's backend_count cache so traffic-time
+                    // rotation-SNI fallback knows how many indices to iterate
+                    // on the first 5xx — without this, the very first 5xx
+                    // before any refresh cycle would skip rotation entirely.
+                    serving_provider.set_backend_count(outcome.backend_count);
+                    serving_provider.set_backend_keys(outcome.key_index_map());
+                    serving_provider.set_known_backend_keys(outcome.homogeneous_pubkeys());
+
+                    // Store the configured context length so latency routing can
+                    // filter out providers that can't serve oversized requests.
+                    if let Some(ctx_tokens) = context_length {
+                        let ptr = Arc::as_ptr(&serving_provider) as *const () as usize;
+                        let mut states = pool_load_state
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        states.entry(ptr).or_default().max_context_tokens =
+                            Some(ctx_tokens);
+                    }
+
+                    if outcome.total_pinned == 0 {
+                        // Fail closed: reject all TLS until a future refresh's
+                        // cumulative discovery pins at least one fingerprint.
+                        serving_provider.block_connections();
+                        warn!(
+                            model = %model_name,
+                            url = %url,
+                            successful_calls = outcome.successful_calls,
+                            failed_calls = outcome.failed_calls,
+                            verify_failures = outcome.verify_failures,
+                            failure_reason_count = outcome.failure_reasons.len(),
+                            "No TLS fingerprints pinned during initial discovery — provider will reject connections until attestation succeeds"
+                        );
+                    } else {
+                        info!(
+                            model = %model_name,
+                            url = %url,
+                            backend_count = outcome.backend_count,
+                            successful_calls = outcome.successful_calls,
+                            failed_calls = outcome.failed_calls,
+                            verify_failures = outcome.verify_failures,
+                            new_fingerprints = outcome.new_fingerprints,
+                            total_pinned = outcome.total_pinned,
+                            replaced_state = outcome.replaced_state,
+                            distinct_keys = outcome.distinct_pubkeys().len(),
+                            distinct_identities = outcome.distinct_identities().len(),
+                            divergent_algo_count = outcome.divergent_algos().len(),
+                            observed_fingerprint_count = outcome.observed_fingerprints.len(),
+                            failure_reason_count = outcome.failure_reasons.len(),
+                            "Initial attestation discovery complete"
+                        );
+                        // Pre-warm all bucket clients in the background so the
+                        // inline verification cost is paid at startup rather than
+                        // on the first request to each bucket.
+                        serving_provider.clone().pre_warm();
+                    }
+
+                    let serving_trait =
+                        serving_provider.clone() as Arc<InferenceProviderTrait>;
+                    let pub_keys: Vec<(String, Arc<InferenceProviderTrait>)> = outcome
+                        .distinct_pubkeys()
+                        .into_iter()
+                        .map(|pk| (pk, serving_trait.clone()))
+                        .collect();
+
+                    (
+                        model_name,
+                        url,
+                        serving_trait,
+                        pub_keys,
+                        outcome.total_pinned as u32,
+                        state,
+                    )
+                }
+            })
+            .collect();
+
+        use futures::stream::{self, StreamExt};
+        let new_results: Vec<_> = stream::iter(endpoint_futures)
+            .buffer_unordered(20)
+            .collect()
+            .await;
+
+        // Phase 2: Merge reused and new providers, update mappings.
+        let mut model_providers: HashMap<String, Vec<Arc<InferenceProviderTrait>>> = HashMap::new();
+        let mut pub_key_updates: Vec<(String, Arc<InferenceProviderTrait>)> = Vec::new();
+        let mut new_url_cache: HashMap<String, Arc<InferenceProviderTrait>> = HashMap::new();
+
+        // Reused providers (URL unchanged — keep warm TLS connections).
+        //
+        // For providers whose per-URL `FingerprintState` is tracked (normal prod
+        // case), run a small cumulative-discovery pass: N fresh attestation calls
+        // with their own reqwest clients, hitting (hopefully) different L4 backends.
+        // This accumulates verified TLS fingerprints over time into the shared
+        // `FingerprintState`, and harvests signing pubkeys from any responses. A
+        // single initial discovery only sees the backend(s) the first few TCP
+        // connections happen to hash to; subsequent cycles cover the rest. Once a
+        // backend's fingerprint is pinned it stays pinned for the life of the
+        // provider (Pinned state only grows).
+        //
+        // Cumulative discovery also serves as PR #537's self-heal: if a provider
+        // has no pubkey mapping (lost during a failed initial fetch), the pubkeys
+        // harvested here backfill the mapping. If discovery turns up nothing at
+        // all AND the mapping is still missing, evict the URL so it's recreated
+        // from a fresh Bootstrap state next cycle.
+        //
+        // For reused providers WITHOUT tracked fingerprint state (e.g., mock
+        // providers injected directly into the cache by tests), fall back to the
+        // legacy per-algo refetch path which works against the trait object.
+        {
+            // Snapshot `pubkey_to_providers` as an immutable set of `(pubkey,
+            // provider_ptr)` pairs. Using pairs (not just pointers) is key:
+            // a provider can be registered for one algo (ECDSA) but missing
+            // the other (Ed25519) — we want to backfill the missing algo's
+            // pubkey without skipping just because *some* mapping exists.
+            //
+            // Kept immutable during the classify loop. A previous revision
+            // used `known_ptrs.insert(ptr)` to deduplicate, which mutated the
+            // set as we iterated; when two models shared one provider the
+            // second iteration wrongly saw "already mapped" because the first
+            // iteration had just inserted. Dedup of per-provider work is now
+            // tracked separately in `processed_ptrs` below.
+            let (mapped_ptrs, existing_pubkey_entries): (HashSet<usize>, HashSet<(String, usize)>) = {
+                let mappings = self.provider_mappings.read().await;
+                let ptrs = mappings
+                    .pubkey_to_providers
+                    .values()
+                    .flatten()
+                    .map(|p| Arc::as_ptr(p) as *const () as usize)
+                    .collect();
+                let pairs = mappings
+                    .pubkey_to_providers
+                    .iter()
+                    .flat_map(|(pk, providers)| {
+                        let pk = pk.clone();
+                        providers
+                            .iter()
+                            .map(move |p| (pk.clone(), Arc::as_ptr(p) as *const () as usize))
+                    })
+                    .collect();
+                (ptrs, pairs)
+            };
+
+            // Snapshot tracked fingerprint states — releasing the lock before
+            // we await so we don't block other refresh operations.
+            let tracked_states: HashMap<String, Arc<std::sync::RwLock<FingerprintState>>> = {
+                let map = self.inference_url_fingerprint_states.read().await;
+                map.clone()
+            };
+
+            // Classify each reused provider and build parallel work queues.
+            // Running the per-provider discovery/refetch calls concurrently
+            // keeps refresh latency bounded regardless of pool size — with
+            // dozens of models, a sequential loop could add minutes per
+            // cycle and starve the background refresh task.
+            #[derive(Debug)]
+            enum ReusedClassification {
+                /// Blocked state — short-circuit, no network call, evict.
+                EvictBlocked,
+                /// Cumulative discovery with the tracked fingerprint_state.
+                Discover(Arc<std::sync::RwLock<FingerprintState>>),
+                /// Legacy refetch — no tracked fingerprint_state but provider
+                /// has no pubkey mapping either. Falls back to the per-algo
+                /// refetch path against the trait object (preserves the old
+                /// behavior for test-injected MockProviders).
+                LegacyRefetch,
+                /// No action — provider is healthy; nothing to do this cycle.
+                Skip,
+            }
+
+            use futures::FutureExt;
+
+            type DiscoveryTask = futures::future::BoxFuture<
+                'static,
+                (
+                    String,
+                    String,
+                    Arc<InferenceProviderTrait>,
+                    u64,
+                    DiscoveryOutcome,
+                ),
+            >;
+            type LegacyTask = futures::future::BoxFuture<
+                'static,
+                (String, String, Vec<(String, Arc<InferenceProviderTrait>)>),
+            >;
+
+            let mut urls_to_evict: Vec<String> = Vec::new();
+            let mut evicted_models: Vec<String> = Vec::new();
+            let mut evicted_provider_ptrs: HashSet<usize> = HashSet::new();
+            let mut discovery_tasks: Vec<DiscoveryTask> = Vec::new();
+            let mut legacy_tasks: Vec<LegacyTask> = Vec::new();
+
+            // `processed_ptrs` is only used to deduplicate work per provider
+            // (the same Arc can back multiple models). Membership lookups
+            // against `mapped_ptrs` use the immutable snapshot above.
+            let mut processed_ptrs: HashSet<usize> = HashSet::new();
+
+            for (model_name, url, provider) in &reused {
+                let ptr = Arc::as_ptr(provider) as *const () as usize;
+                let already_processed = !processed_ptrs.insert(ptr);
+                if already_processed {
+                    // Same provider already classified under another model in
+                    // this loop — skip to avoid enqueuing duplicate work.
+                    continue;
+                }
+                let provider_has_any_pubkey_mapping = mapped_ptrs.contains(&ptr);
+
+                let classification = match tracked_states.get(url) {
+                    Some(state) => {
+                        let is_blocked = matches!(
+                            *state.read().unwrap_or_else(|e| e.into_inner()),
+                            FingerprintState::Blocked
+                        );
+                        if is_blocked {
+                            ReusedClassification::EvictBlocked
+                        } else {
+                            // Always run cumulative discovery for tracked
+                            // providers: accumulates fingerprints and merges
+                            // any missing-algo pubkeys below. The old
+                            // "only-if-missing" gate let partial pubkey
+                            // mappings (e.g. ECDSA registered, Ed25519
+                            // missing) persist forever.
+                            ReusedClassification::Discover(state.clone())
+                        }
+                    }
+                    None => {
+                        if !provider_has_any_pubkey_mapping {
+                            ReusedClassification::LegacyRefetch
+                        } else {
+                            ReusedClassification::Skip
+                        }
+                    }
+                };
+
+                match classification {
+                    ReusedClassification::EvictBlocked => {
+                        warn!(
+                            model = %model_name,
+                            url = %url,
+                            "Reused provider is in Blocked state — evicting for fresh recreation"
+                        );
+                        urls_to_evict.push(url.clone());
+                        evicted_models.push(model_name.clone());
+                        evicted_provider_ptrs.insert(ptr);
+                    }
+                    ReusedClassification::Discover(state) => {
+                        let model_name = model_name.clone();
+                        let url = url.clone();
+                        let provider = provider.clone();
+                        // Read before the cycle starts: a push applied
+                        // meanwhile makes this cycle's push stale.
+                        let generation = provider.count_generation();
+                        let metrics_service = metrics_service.clone();
+                        let verifier = verifier.clone();
+                        let tls_roots = tls_roots.clone();
+                        // No inter-model stagger: rotation routes each call
+                        // to a distinct backend, so per-backend GPU evidence
+                        // pressure per cycle is exactly one attestation,
+                        // regardless of how many models refresh together.
+                        discovery_tasks.push(
+                            async move {
+                                let outcome = Self::discover_model(
+                                    &url,
+                                    &model_name,
+                                    state,
+                                    &tls_roots,
+                                    &verifier,
+                                    metrics_service.as_deref(),
+                                )
+                                .await;
+                                (model_name, url, provider, generation, outcome)
+                            }
+                            .boxed(),
+                        );
+                    }
+                    ReusedClassification::LegacyRefetch => {
+                        let model_name = model_name.clone();
+                        let url = url.clone();
+                        let provider = provider.clone();
+                        legacy_tasks.push(
+                            async move {
+                                let (keys, _, _) =
+                                    Self::fetch_signing_public_keys_for_both_algorithms(
+                                        &provider,
+                                        &model_name,
+                                        &url,
+                                    )
+                                    .await;
+                                (model_name, url, keys)
+                            }
+                            .boxed(),
+                        );
+                    }
+                    ReusedClassification::Skip => {}
+                }
+            }
+
+            use futures::stream::{self as fstream, StreamExt};
+
+            // Run both buckets in parallel. Concurrency cap (10) is smaller
+            // than the new-provider path's 20 because cumulative discovery
+            // isn't critical-path and we don't want to pile on during refresh.
+            //
+            // Drained manually with `while let Some(x) = stream.next().await`
+            // instead of `.collect::<Vec<_>>()` because the collector's HRTB
+            // inference trips on tuples containing trait objects like
+            // `Arc<dyn InferenceProvider + Send + Sync>` in this context.
+            let drive_discovery = async {
+                let mut stream = fstream::iter(discovery_tasks).buffer_unordered(10);
+                let mut out = Vec::new();
+                while let Some(x) = stream.next().await {
+                    out.push(x);
+                }
+                out
+            };
+            let drive_legacy = async {
+                let mut stream = fstream::iter(legacy_tasks).buffer_unordered(10);
+                let mut out = Vec::new();
+                while let Some(x) = stream.next().await {
+                    out.push(x);
+                }
+                out
+            };
+            let (discovery_results, legacy_results) = tokio::join!(drive_discovery, drive_legacy);
+
+            for (model_name, url, provider, generation, outcome) in discovery_results {
+                record_backend_key_divergence(
+                    self.metrics_service.get().map(Arc::as_ref),
+                    &model_name,
+                    &outcome,
+                );
+                if outcome.new_fingerprints > 0 || outcome.replaced_state {
+                    info!(
+                        model = %model_name,
+                        url = %url,
+                        backend_count = outcome.backend_count,
+                        new_fingerprints = outcome.new_fingerprints,
+                        total_pinned = outcome.total_pinned,
+                        verify_failures = outcome.verify_failures,
+                        replaced_state = outcome.replaced_state,
+                        observed_fingerprint_count = outcome.observed_fingerprints.len(),
+                        failure_reason_count = outcome.failure_reasons.len(),
+                        "Cumulative discovery expanded pinned backend set"
+                    );
+                } else {
+                    info!(
+                        model = %model_name,
+                        url = %url,
+                        backend_count = outcome.backend_count,
+                        successful_calls = outcome.successful_calls,
+                        failed_calls = outcome.failed_calls,
+                        verify_failures = outcome.verify_failures,
+                        total_pinned = outcome.total_pinned,
+                        replaced_state = outcome.replaced_state,
+                        observed_fingerprint_count = outcome.observed_fingerprints.len(),
+                        failure_reason_count = outcome.failure_reasons.len(),
+                        "Cumulative discovery cycle (no new fingerprints)"
+                    );
+                }
+
+                // Refresh the provider's backend_count cache so the
+                // rotation-SNI traffic fallback uses the latest known healthy
+                // count. A `count_zero` cycle yields 0 — that's still a
+                // useful update because it disables rotation fallback for
+                // this provider until the next cycle proves at least one
+                // backend healthy again.
+                //
+                // Applied as one versioned push: if another push landed after
+                // this cycle began, it is newer, so this one is discarded.
+                let applied = provider.apply_discovery(inference_providers::DiscoveryPush {
+                    generation,
+                    count: outcome.backend_count,
+                    keys: outcome.key_index_map(),
+                    known_keys: outcome.homogeneous_pubkeys(),
+                    complete: outcome.replaced_state,
+                });
+                if !applied {
+                    info!(
+                        model = %model_name,
+                        backend_count = outcome.backend_count,
+                        "Discovery push older than an applied one; discarded"
+                    );
+                }
+
+                let ptr = Arc::as_ptr(&provider) as *const () as usize;
+                let provider_has_any_pubkey_mapping = mapped_ptrs.contains(&ptr);
+
+                // Merge any pubkeys we harvested. Dedup by (pubkey, provider)
+                // pair so we don't accumulate duplicates when an algo's
+                // mapping already exists but another algo was missing.
+                let mut backfilled = 0usize;
+                for pk in outcome.distinct_pubkeys() {
+                    if !existing_pubkey_entries.contains(&(pk.clone(), ptr)) {
+                        backfilled += 1;
+                        pub_key_updates.push((pk, provider.clone()));
+                    }
+                }
+                if backfilled > 0 {
+                    info!(
+                        model = %model_name,
+                        url = %url,
+                        backfilled_pubkeys = backfilled,
+                        "Added signing keys for reused provider via cumulative discovery"
+                    );
+                }
+
+                // Evict only when the provider has no mapping AT ALL and this
+                // round produced none either — a complete failure. Providers
+                // with partial mappings keep serving while we retry other
+                // algos on the next cycle.
+                if backfilled == 0 && !provider_has_any_pubkey_mapping && outcome.total_pinned == 0
+                {
+                    warn!(
+                        model = %model_name,
+                        url = %url,
+                        successful_calls = outcome.successful_calls,
+                        failed_calls = outcome.failed_calls,
+                        "Reused provider has no pubkey mapping and cumulative discovery found nothing — evicting for fresh recreation"
+                    );
+                    urls_to_evict.push(url);
+                    evicted_models.push(model_name);
+                    evicted_provider_ptrs.insert(ptr);
+                }
+            }
+
+            for (model_name, url, keys) in legacy_results {
+                if keys.is_empty() {
+                    warn!(
+                        model = %model_name,
+                        url = %url,
+                        "Legacy refetch failed — evicting from cache for fresh recreation"
+                    );
+                    // Find the provider Arc for this model so we can prune its
+                    // pubkey mappings at eviction time.
+                    if let Some((_, _, provider)) =
+                        reused.iter().find(|(_, u, _)| u == &url).cloned()
+                    {
+                        evicted_provider_ptrs.insert(Arc::as_ptr(&provider) as *const () as usize);
+                    }
+                    urls_to_evict.push(url);
+                    evicted_models.push(model_name);
+                } else {
+                    info!(
+                        model = %model_name,
+                        pub_keys = keys.len(),
+                        "Legacy refetch recovered signing keys"
+                    );
+                    pub_key_updates.extend(keys);
+                }
+            }
+
+            if !urls_to_evict.is_empty() {
+                let evict_set: HashSet<&str> = urls_to_evict.iter().map(|u| u.as_str()).collect();
+                reused.retain(|(_, url, _)| !evict_set.contains(url.as_str()));
+
+                {
+                    // Never evict a pinned (out-of-band, attested) model — a DB
+                    // inference-url model sharing its name (e.g. a Blocked
+                    // fingerprint) must not remove the pinned provider, which the
+                    // insert guards would then refuse to restore. Mirrors the
+                    // guards on the insert paths and remove_stale_providers.
+                    let pinned = self
+                        .pinned_models
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let mut mappings = self.provider_mappings.write().await;
+                    for model in &evicted_models {
+                        if pinned.contains(model) {
+                            warn!(model = %model, "Skipping eviction of a pinned (attested) provider");
+                            continue;
+                        }
+                        mappings.model_to_providers.remove(model);
+                    }
+                    // Prune pubkey_to_providers of entries pointing at the
+                    // evicted provider Arcs. Otherwise evicted providers stay
+                    // alive via their pubkey mapping (keeping their reqwest
+                    // clients and, via mapped_ptrs on future refreshes, being
+                    // incorrectly classified as "mapped").
+                    if !evicted_provider_ptrs.is_empty() {
+                        mappings.pubkey_to_providers.retain(|_, providers| {
+                            providers.retain(|p| {
+                                !evicted_provider_ptrs
+                                    .contains(&(Arc::as_ptr(p) as *const () as usize))
+                            });
+                            !providers.is_empty()
+                        });
+                    }
+                }
+                {
+                    let mut cache = self.inference_url_providers.write().await;
+                    for url in &urls_to_evict {
+                        cache.remove(url);
+                    }
+                }
+                {
+                    let mut states = self.inference_url_fingerprint_states.write().await;
+                    for url in &urls_to_evict {
+                        states.remove(url);
+                    }
+                }
+                info!(
+                    count = urls_to_evict.len(),
+                    "Evicted blocked/dead providers from cache — will recreate next refresh"
+                );
+            }
+        }
+
+        for (model_name, url, provider) in &reused {
+            model_providers
+                .entry(model_name.clone())
+                .or_default()
+                .push(provider.clone());
+            new_url_cache.insert(url.clone(), provider.clone());
+        }
+
+        // Newly created providers
+        let mut new_fingerprint_states: HashMap<String, Arc<std::sync::RwLock<FingerprintState>>> =
+            HashMap::new();
+        for (model_name, url, provider, pub_keys, pinned_count, state) in &new_results {
+            info!(
+                model = %model_name,
+                url = %url,
+                pub_keys = pub_keys.len(),
+                pinned_fingerprints = pinned_count,
+                "Registered inference_url model"
+            );
+            model_providers
+                .entry(model_name.clone())
+                .or_default()
+                .push(provider.clone());
+            pub_key_updates.extend(pub_keys.iter().cloned());
+            new_url_cache.insert(url.clone(), provider.clone());
+            new_fingerprint_states.insert(url.clone(), state.clone());
+        }
+
+        // In partial mode (admin PATCH), identify stale URL-cache entries for models
+        // whose `inference_url` is changing.  Two cases arise:
+        //
+        // 1. Non-pinned models: the admin route calls `unregister_provider` before
+        //    this function, which already evicts the old URL entries from both caches
+        //    (see the cleanup added to `unregister_provider`).  No further action
+        //    needed here for that case.
+        //
+        // 2. Pinned models: the admin route skips `unregister_provider` for pinned
+        //    models (a model with a Chutes fallback, for example).  For those models
+        //    the old NEAR provider is still in `model_to_providers` when we arrive
+        //    here.  We capture the old provider pointers for models being replaced,
+        //    excluding reused providers, and use them to evict the corresponding old
+        //    URL entries from the caches.
+        //
+        // Lock ordering: we read `provider_mappings` here (before the write below),
+        // drop it, then separately read `inference_url_providers` — no two locks are
+        // held simultaneously.
+        let stale_url_cache_entries: std::collections::HashSet<String> = if partial {
+            let reused_ptrs: std::collections::HashSet<usize> = reused
+                .iter()
+                .map(|(_, _, p)| Arc::as_ptr(p) as *const () as usize)
+                .collect();
+            let new_urls: std::collections::HashSet<&str> =
+                new_url_cache.keys().map(|u| u.as_str()).collect();
+            let old_ptrs: std::collections::HashSet<usize> = {
+                let mappings = self.provider_mappings.read().await;
+                let mut ptrs = std::collections::HashSet::new();
+                for model_name in model_providers.keys() {
+                    if let Some(old) = mappings.model_to_providers.get(model_name) {
+                        for p in old {
+                            let ptr = Arc::as_ptr(p) as *const () as usize;
+                            if !reused_ptrs.contains(&ptr) {
+                                ptrs.insert(ptr);
+                            }
+                        }
+                    }
+                }
+                ptrs
+            };
+            if old_ptrs.is_empty() {
+                std::collections::HashSet::new()
+            } else {
+                let cache = self.inference_url_providers.read().await;
+                cache
+                    .iter()
+                    .filter_map(|(url, p)| {
+                        let ptr = Arc::as_ptr(p) as *const () as usize;
+                        if old_ptrs.contains(&ptr) && !new_urls.contains(url.as_str()) {
+                            Some(url.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            }
+        } else {
+            std::collections::HashSet::new()
+        };
+
+        // Atomic update: replace model providers and rebuild pubkey mappings
+        {
+            let mut mappings = self.provider_mappings.write().await;
+
+            // Collect reused provider ptrs so we can exclude them from pruning.
+            // Reused providers keep the same Arc, so their pubkey mappings are still valid.
+            let reused_provider_ptrs: std::collections::HashSet<usize> = reused
+                .iter()
+                .map(|(_, _, p)| Arc::as_ptr(p) as *const () as usize)
+                .collect();
+
+            // Collect old provider ptrs for models being replaced, so we can prune pubkeys.
+            // Exclude reused providers — they keep their existing pubkey mappings.
+            let mut old_provider_ptrs = std::collections::HashSet::new();
+            for model_name in model_providers.keys() {
+                if let Some(old) = mappings.model_to_providers.get(model_name) {
+                    for p in old {
+                        let ptr = Arc::as_ptr(p) as *const () as usize;
+                        if !reused_provider_ptrs.contains(&ptr) {
+                            old_provider_ptrs.insert(ptr);
+                        }
+                    }
+                }
+            }
+
+            // Combine the discovered (NEAR) providers with the out-of-band pinned
+            // (Chutes) ones so discovery can never DROP or overwrite a pinned
+            // provider — see [`Self::merge_discovered_and_pinned`]. This is the exact
+            // substitution-prevention the pinning exists for.
+            let pinned_providers = self
+                .pinned_providers
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            for (model_name, providers) in
+                Self::merge_discovered_and_pinned(model_providers, &pinned_providers)
+            {
+                mappings.model_to_providers.insert(model_name, providers);
+            }
+            if !old_provider_ptrs.is_empty() {
+                mappings.pubkey_to_providers.retain(|_, providers| {
+                    providers.retain(|p| {
+                        !old_provider_ptrs.contains(&(Arc::as_ptr(p) as *const () as usize))
+                    });
+                    !providers.is_empty()
+                });
+                // Prune the per-provider failure counters for genuinely-replaced
+                // providers. `old_provider_ptrs` OVER-approximates "replaced": a
+                // pinned (Chutes) provider is collected into it on every refresh — it
+                // isn't in the URL-cache `reused_provider_ptrs` set — yet it is
+                // re-merged into `model_to_providers` just above, and one Arc can back
+                // several models. So filter against the post-merge live pointers
+                // (mirrors `prune_stale_pinned`'s shared-Arc guard): a counter is
+                // dropped only when its provider is replaced AND no longer referenced.
+                // Without this the prune would reset a still-served pinned fallback's
+                // consecutive-failure counter every refresh, so it could never stay
+                // demoted (demotion needs >=10 consecutive failures); the map is also
+                // keyed by Arc pointer address, so a stale entry could let a future
+                // provider at a recycled address inherit a demotion-level count.
+                let live_ptrs: std::collections::HashSet<usize> = mappings
+                    .model_to_providers
+                    .values()
+                    .flat_map(|ps| ps.iter().map(|p| Arc::as_ptr(p) as *const () as usize))
+                    .collect();
+                Self::prune_replaced_failure_counts(
+                    &mut self
+                        .provider_failure_counts
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner()),
+                    &old_provider_ptrs,
+                    &live_ptrs,
+                );
+            }
+
+            for (key, provider) in pub_key_updates {
+                mappings
+                    .pubkey_to_providers
+                    .entry(key)
+                    .or_default()
+                    .push(provider);
+            }
+        }
+
+        // Log pubkey mapping state for debugging E2EE routing issues
+        let (pubkey_count, pubkey_summaries) = {
+            let mappings = self.provider_mappings.read().await;
+            let count = mappings.pubkey_to_providers.len();
+            let summaries: Vec<String> = mappings
+                .pubkey_to_providers
+                .iter()
+                .take(10)
+                .map(|(k, v)| {
+                    let prefix: String = k.chars().take(16).collect();
+                    format!("{}...({}chars,{}providers)", prefix, k.len(), v.len())
+                })
+                .collect();
+            (count, summaries)
+        };
+        info!(
+            pubkey_mapping_count = pubkey_count,
+            pubkey_summaries = ?pubkey_summaries,
+            "pubkey_to_providers state after update"
+        );
+
+        // Update the URL→provider cache.
+        //
+        // Partial mode (admin PATCH): merge new entries into the existing map
+        // so that untouched models keep their warm providers and fingerprint
+        // state.  Full mode (periodic sync): replace the map entirely so that
+        // URLs for models that have been removed are pruned.
+        {
+            let mut cache = self.inference_url_providers.write().await;
+            if partial {
+                // Evict stale URL entries for models whose inference_url changed.
+                // Without this, the old URL key would stay warm in the cache even
+                // after the model's URL was updated via a PATCH, leaking state.
+                for url in &stale_url_cache_entries {
+                    cache.remove(url);
+                }
+                // Merge: only insert/replace the URLs we just processed.
+                for (url, provider) in new_url_cache {
+                    cache.insert(url, provider);
+                }
+            } else {
+                *cache = new_url_cache;
+            }
+        }
+
+        // Rebuild the URL → FingerprintState map so its key set exactly
+        // matches the active inference_url set:
+        // - Newly-created URLs take the freshly-discovered state.
+        // - Reused URLs keep their existing entries (cumulative discovery
+        //   mutated the Arc in place).
+        // - URLs no longer in the active set are pruned on a full sync —
+        //   prevents a slow leak of stale per-URL state as models are added
+        //   and removed.  On a partial sync we only insert new states and
+        //   leave existing ones untouched, except stale entries for models
+        //   whose URL changed are evicted to match the URL cache cleanup above.
+        {
+            let mut states = self.inference_url_fingerprint_states.write().await;
+            if partial {
+                for url in &stale_url_cache_entries {
+                    states.remove(url);
+                }
+            }
+            for (url, state) in new_fingerprint_states {
+                states.insert(url, state);
+            }
+            if !partial {
+                let active_urls = self.inference_url_providers.read().await;
+                states.retain(|url, _| active_urls.contains_key(url));
+            }
+        }
+
+        info!(
+            total = models.len(),
+            reused = reused.len(),
+            created = new_results.len(),
+            "Loaded inference_url models"
+        );
+    }
+}

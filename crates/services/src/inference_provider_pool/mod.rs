@@ -23,6 +23,7 @@ mod discovery;
 mod error_classify;
 mod external;
 mod failover;
+mod inference_url;
 mod non_chat;
 mod refresh;
 mod verifier;

@@ -11,6 +11,7 @@ paths:
 Workflows triggered by `issue_comment`, `pull_request_target`, or `workflow_run` run with the base repository's secrets, and a comment can target a fork PR.
 
 - In those workflows, everything executable (scripts, actions config, repo rules) comes from the trusted checkout at the workspace root: the default branch, or the base revision. Check PR code out to a separate path with `persist-credentials: false` and treat it as data only; never run it, source it, or let it write to `GITHUB_ENV`/`GITHUB_PATH`.
+- GitHub blocks `pull_request_target` on public repositories by default, and such runs fail to start. Start the trusted workflow with `workflow_run` after a small `pull_request` workflow, as `pr-review.yml` does.
 - Plain `pull_request` runs check out the PR merge commit and are trusted only because fork PRs get no secrets there. Rules or prompts that judge the PR (review criteria) still come from the base revision, so a PR cannot loosen its own review.
 - Gate comment triggers on the commenter having write access, checked before anything is checked out, as `claude.yml` does.
 - Never interpolate untrusted text (PR titles, bodies, comments, branch names) into a `run:` script via `${{ }}`; pass it through `env:` and quote it. Untrusted multi-line values written to `GITHUB_OUTPUT` need a random heredoc delimiter.

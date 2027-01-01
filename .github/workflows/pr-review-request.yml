@@ -1,0 +1,18 @@
+name: PR review request
+
+# Starts `pr-review.yml`, which runs from the default branch. No token, no checkout, no secret: GitHub
+# blocks `pull_request_target` on public repositories by default, so the trigger is its own workflow.
+# It does not run on a PR with merge conflicts: comment `@claude review` once they are resolved.
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review]
+
+permissions: {}
+
+jobs:
+  request:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "The PR review workflow runs from the default branch and comments on the PR." >> "$GITHUB_STEP_SUMMARY"

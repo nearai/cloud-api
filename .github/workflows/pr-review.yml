@@ -9,8 +9,9 @@ name: PR review
 # out under pr-head/ as data only and is never executed.
 
 on:
-  pull_request_target: # zizmor: ignore[dangerous-triggers] PR head is read as data only; same-repo PRs only.
-    types: [opened, reopened, ready_for_review]
+  workflow_run: # zizmor: ignore[dangerous-triggers] PR head is read as data only; same-repo PRs only.
+    workflows: [PR review request]
+    types: [completed]
   issue_comment: # zizmor: ignore[dangerous-triggers] gate checks the commenter's write permission first.
     types: [created]
 
@@ -19,7 +20,8 @@ permissions: {}
 jobs:
   gate:
     if: >-
-      github.event_name == 'pull_request_target' ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.conclusion == 'success') ||
       (github.event.issue.pull_request &&
        (contains(github.event.comment.body, '@claude review') ||
         contains(github.event.comment.body, '@claude code review')))
@@ -40,6 +42,8 @@ jobs:
         with:
           script: |
             const comment = context.payload.comment;
+            let number = context.issue.number;
+            let sha;
             if (comment) {
               if (comment.user.type === 'Bot') return core.notice('Skipped: the commenter is a bot.');
               if (!/^\s*@claude (code )?review\b/m.test(comment.body)) {
@@ -50,8 +54,17 @@ jobs:
               if (!['admin', 'write', 'maintain'].includes(access.permission)) {
                 return core.notice('Skipped: the commenter has no write permission.');
               }
+            } else {
+              // Only the head commit is taken from the triggering run; the rest is read from the API.
+              sha = context.payload.workflow_run.head_sha;
+              const { data } = await github.rest.repos.listPullRequestsAssociatedWithCommit(
+                { ...context.repo, commit_sha: sha, per_page: 100 });
+              const open = data.filter((p) => p.state === 'open' && p.head.sha === sha);
+              if (open.length !== 1) return core.notice('Skipped: not exactly one open PR has this head.');
+              number = open[0].number;
             }
-            const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: context.issue.number });
+            const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: number });
+            if (sha && pr.head.sha !== sha) return core.notice('Skipped: the PR moved on.');
             if (pr.state !== 'open' || pr.draft || pr.user.type === 'Bot' ||
                 pr.head.repo?.full_name !== `${context.repo.owner}/${context.repo.repo}`) {
               return core.notice('Skipped: needs an open, non-draft, non-bot, same-repository PR.');

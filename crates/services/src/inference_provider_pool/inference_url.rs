@@ -1,3 +1,5 @@
+//! Loading the models served by an inference URL.
+
 use super::discovery::{record_backend_key_divergence, DiscoveryOutcome};
 use super::verifier::PoolBackendVerifier;
 use super::*;
@@ -15,6 +17,10 @@ impl InferenceProviderPool {
     /// provided models without evicting untouched entries.  Pass
     /// `partial = false` from the periodic sync / startup paths to replace
     /// the URL-provider cache wholesale and prune stale entries.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "reuse, creation and merge phases of one provider refresh"
+    )]
     pub async fn load_inference_url_models(
         &self,
         models: Vec<(String, String, Option<u32>)>,

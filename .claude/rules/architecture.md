@@ -35,7 +35,7 @@ Add a trait, generic, or wrapper only when it has two real implementations or a 
 
 ## Errors
 
-API errors use `ErrorResponse` (`crates/api/src/models.rs`) with the standard types `unauthorized`, `forbidden`, `not_found`, `conflict`, `validation_error`. Services return typed errors; routes convert them (see `crates/api/src/conversions.rs` and `crates/api/src/routes/common.rs`). Keep the cause when converting: `map_err(|_| ...)` that discards the source error hides the real failure.
+API errors use `ErrorResponse` (`crates/api/src/models.rs`; the `/v1/messages` routes use `AnthropicErrorResponse`) with OpenAI-style `type` strings such as `invalid_request_error`, `invalid_api_key`, `not_found_error`, `rate_limit_exceeded` and `server_error`; reuse the one a similar route answers. Services return typed errors; routes convert them (see `crates/api/src/conversions.rs` and `crates/api/src/routes/common.rs`). Keep the cause when converting: `map_err(|_| ...)` that discards the source error hides the real failure.
 
 ## Runtime configuration
 
@@ -50,6 +50,14 @@ Runtime-changeable config is served by cloud-platform (`GET /v1/internal/runtime
 - Consumers that need settings at startup register before the load, so a served value governs the first read.
 - A request never reads the configuration from cloud-platform: it is loaded at startup and polled in the background (`If-None-Match`; a `304` keeps the state).
 - Runtime trust pins for attested backup providers follow `docs/security/attested-provider-runtime-trust.md`.
+
+## Split modules
+
+In `inference_provider_pool/`, `routes/completions/` and `attested/nearai/` each file owns one concern, given by its name and, where the name is not enough, its `//!` header. Put a change in the file that owns it, not in `mod.rs`.
+
+## Function length
+
+`clippy::too_many_lines` fails CI for functions over 160 lines (blank lines and comments not counted; threshold in `clippy.toml`); unit tests of `api`, `services` and `inference_providers` and the `mock_cp` tests are exempt. Split a new long function. Do not add `#[expect(clippy::too_many_lines)]` to avoid it; remove an existing one once its function fits.
 
 ## File size
 

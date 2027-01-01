@@ -1,3 +1,5 @@
+//! Requests pinned to an ephemeral model key.
+
 use super::fleet::Fleet;
 
 use crate::{AttestationError, CompletionError};

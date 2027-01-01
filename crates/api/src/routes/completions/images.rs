@@ -19,6 +19,10 @@ use super::*;
         ("api_key" = [])
     )
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "validation, dispatch, error mapping and usage share one handler"
+)]
 pub async fn image_generations(
     State(app_state): State<AppState>,
     Extension(api_key): Extension<AuthenticatedApiKey>,
@@ -403,6 +407,10 @@ pub async fn image_generations(
     security(
         ("api_key" = [])
     )
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "parses the multipart form, dispatches and records usage in one handler"
 )]
 pub async fn image_edits(
     State(app_state): State<AppState>,

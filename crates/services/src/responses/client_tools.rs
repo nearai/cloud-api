@@ -430,6 +430,10 @@ fn register(tools: &mut HashMap<String, Tool>, tool: Tool) -> Result<String, Str
     Ok(alias)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "rewrites tools, replayed input items and tool choice in one pass"
+)]
 pub fn normalize_request(mut body: Value) -> Result<(Value, ClientToolAdapter), String> {
     promote_inline_tools(&mut body)?;
     let mut registry = Registry {

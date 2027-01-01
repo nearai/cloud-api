@@ -287,6 +287,10 @@ impl AttestationService {
     /// routing pin from here on; the receiver yields the report. `retry_index` is the
     /// backend that holds the signatures, when the provider knows it; without it nothing
     /// is retried.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "mostly the spawned store task, which owns the captured request state"
+    )]
     pub(super) fn spawn_signature_store(
         &self,
         provider: Arc<dyn InferenceProvider + Send + Sync>,

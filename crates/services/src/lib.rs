@@ -1,3 +1,8 @@
+#![cfg_attr(
+    test,
+    allow(clippy::too_many_lines, reason = "test cases read top to bottom")
+)]
+
 pub mod admin_settings;
 pub mod attestation;
 pub mod auth;

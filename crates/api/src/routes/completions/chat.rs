@@ -281,6 +281,10 @@ pub async fn chat_completions(
 // Split from `chat_completions` only to correctly scope the tracing span:
 // using span.enter() in an async fn risks the guard outliving an .await yield,
 // causing other tasks on the same thread to inherit this span's context.
+#[expect(
+    clippy::too_many_lines,
+    reason = "request gating, auto-redact and both response modes are still one handler"
+)]
 pub(super) async fn chat_completions_inner(
     app_state: crate::routes::api::AppState,
     api_key: crate::middleware::auth::AuthenticatedApiKey,

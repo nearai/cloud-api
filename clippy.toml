@@ -3,3 +3,6 @@ allow-panic-in-tests = true
 allow-dbg-in-tests = true
 allow-print-in-tests = true
 allowed-wildcard-imports = ["super"]
+
+# Blank lines and comments are not counted.
+too-many-lines-threshold = 160

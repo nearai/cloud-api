@@ -1097,6 +1097,10 @@ fn typed_response_request(
     Ok(request)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers request checks and both the streaming and collected replies"
+)]
 async fn create_legacy_response(
     State(state): State<ResponseRouteState>,
     Extension(api_key): Extension<AuthenticatedApiKey>,

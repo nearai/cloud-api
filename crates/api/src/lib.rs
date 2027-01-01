@@ -1,3 +1,8 @@
+#![cfg_attr(
+    test,
+    allow(clippy::too_many_lines, reason = "test cases read top to bottom")
+)]
+
 #[doc(hidden)]
 pub mod attested_3p_startup;
 pub mod cloud_platform;

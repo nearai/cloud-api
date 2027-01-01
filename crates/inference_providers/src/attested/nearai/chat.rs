@@ -17,6 +17,10 @@ use std::time::Duration;
 
 impl Fleet {
     /// Performs a streaming chat completion request
+    #[expect(
+        clippy::too_many_lines,
+        reason = "payload setup, backend selection and rejection failover for a stream"
+    )]
     pub(super) async fn stream_chat(
         &self,
         params: ChatCompletionParams,
@@ -309,6 +313,10 @@ impl Fleet {
     }
 
     /// Performs a chat completion request
+    #[expect(
+        clippy::too_many_lines,
+        reason = "payload setup, reconnect and response checks for a non-streaming call"
+    )]
     pub(super) async fn complete_chat(
         &self,
         params: ChatCompletionParams,

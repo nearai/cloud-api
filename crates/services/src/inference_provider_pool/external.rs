@@ -1,3 +1,5 @@
+//! Loading and refreshing third-party providers.
+
 use super::*;
 use inference_providers::{ExternalProvider, ExternalProviderConfig, ProviderConfig};
 

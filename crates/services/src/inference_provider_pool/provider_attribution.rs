@@ -1,3 +1,5 @@
+//! Result types that name the serving provider.
+
 use inference_providers::{InferenceProvider, StreamingResult};
 use std::sync::Arc;
 

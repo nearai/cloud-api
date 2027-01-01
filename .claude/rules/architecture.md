@@ -35,7 +35,7 @@ Add a trait, generic, or wrapper only when it has two real implementations or a 
 
 ## Errors
 
-API errors use `ErrorResponse` (`crates/api/src/models.rs`) with the standard types `unauthorized`, `forbidden`, `not_found`, `conflict`, `validation_error`. Services return typed errors; routes convert them (see `crates/api/src/conversions.rs` and `crates/api/src/routes/common.rs`). Keep the cause when converting: `map_err(|_| ...)` that discards the source error hides the real failure.
+API errors use `ErrorResponse` (`crates/api/src/models.rs`; the `/v1/messages` routes use `AnthropicErrorResponse`) with OpenAI-style `type` strings such as `invalid_request_error`, `authentication_error`, `not_found_error`, `rate_limit_error` and `server_error`; reuse an existing one. Services return typed errors; routes convert them (see `crates/api/src/conversions.rs` and `crates/api/src/routes/common.rs`). Keep the cause when converting: `map_err(|_| ...)` that discards the source error hides the real failure.
 
 ## Runtime configuration
 
@@ -50,6 +50,18 @@ Runtime-changeable config is served by cloud-platform (`GET /v1/internal/runtime
 - Consumers that need settings at startup register before the load, so a served value governs the first read.
 - A request never reads the configuration from cloud-platform: it is loaded at startup and polled in the background (`If-None-Match`; a `304` keeps the state).
 - Runtime trust pins for attested backup providers follow `docs/security/attested-provider-runtime-trust.md`.
+
+## Split modules
+
+Put a change in the file that owns the concern; test files are not listed.
+
+- `crates/services/src/inference_provider_pool/`: `mod.rs`: the pool struct, provider registration, signing keys, attestation reports; `chat.rs` / `non_chat.rs`: chat completion entry points / every other modality; `failover.rs`: candidate selection and the retry loop; `error_classify.rs`: retry decisions, error sanitizing, attempt metrics; `context_routing.rs`: input estimate and context-window routing; `body_size.rs`: input estimate counted while a request body is parsed; `route_limits.rs`: the per-candidate attempt bound; `provider_attribution.rs`: result types that name the serving provider; `external.rs`: external and attested third-party providers; `inference_url.rs`: loading inference-URL models; `discovery.rs`: per-backend attestation discovery and pin updates; `verifier.rs`: verified backend clients and channel binding; `refresh.rs`: periodic refresh and removal of stale providers
+- `crates/api/src/routes/completions/`: `mod.rs`: shared helpers (aliases, encryption headers, receipts, usage records); `chat.rs`, `text.rs`: `/v1/chat/completions`, `/v1/completions`; `chat_stream.rs`: rewriting stream chunks, stream usage and error frames; `chat_auto_redact.rs`: redacting requests and unredacting replies; `embeddings.rs`, `images.rs`, `audio.rs`, `rerank.rs`, `score.rs`: that modality's handlers; `privacy.rs` (with `privacy/signatures.rs` for receipts): classify and redact; `models.rs`: model listings; `billing.rs`: guards for provider-reported usage
+- `crates/inference_providers/src/attested/nearai/`: `mod.rs`: config, provider construction, the `InferenceProvider` impls and non-chat calls; `chat.rs`: chat dispatch, streaming and not; `send.rs`: sending over pinned backends, index fallback, TTFT probing; `connections.rs`: per-index verification and pre-warm; `fleet.rs`: per-provider routing state; `prefix_router.rs`: first-turn routing key; `headers_errors.rs`: request headers, payload preparation, upstream error mapping; `attestation.rs`: report collection per backend; `signatures.rs`: signature fetch; `ephemeral.rs`: requests pinned to an ephemeral model key
+
+## Function length
+
+`clippy::too_many_lines` fails CI for functions over 160 lines (blank lines and comments not counted; threshold in `clippy.toml`); test code is exempt. Split a new long function. Do not add `#[expect(clippy::too_many_lines)]` to avoid it; remove an existing one once its function fits.
 
 ## File size
 

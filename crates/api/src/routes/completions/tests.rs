@@ -1867,3 +1867,38 @@ fn text_completions_conversion_strips_internal_encryption_markers() {
     assert_eq!(service_req.extra.get("presence_penalty"), Some(&json!(0.5)));
     assert_eq!(service_req.extra.get("seed"), Some(&json!(42)));
 }
+
+#[test]
+fn image_edit_errors_carry_the_type_of_their_status() {
+    use inference_providers::ImageEditError;
+
+    let http = |status_code| ImageEditError::HttpError {
+        status_code,
+        message: "detail".to_string(),
+    };
+    for (error, status, error_type, message) in [
+        (http(400), 400, "invalid_request_error", "Invalid request"),
+        (http(404), 404, "not_found_error", "Model not found"),
+        (
+            ImageEditError::EditError("The model does not exist".to_string()),
+            404,
+            "not_found_error",
+            "Model not found",
+        ),
+        (http(429), 429, "rate_limit_error", "Rate limit exceeded"),
+        (http(422), 422, "server_error", "Image edit failed"),
+        (http(503), 503, "server_error", "Image edit failed"),
+        (
+            ImageEditError::EditError("boom".to_string()),
+            500,
+            "server_error",
+            "Image edit failed",
+        ),
+    ] {
+        let (got_status, got_type, got_message) = images::image_edit_error_parts(&error);
+        assert_eq!(
+            (got_status.as_u16(), got_type, got_message.as_str()),
+            (status, error_type, message),
+        );
+    }
+}

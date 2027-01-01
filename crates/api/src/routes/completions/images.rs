@@ -396,7 +396,7 @@ pub async fn image_generations(
         (status = 404, description = "Model not found", body = ErrorResponse),
         (status = 413, description = "Payload too large", body = ErrorResponse),
         (status = 500, description = "Server error", body = ErrorResponse),
-        (status = 429, description = "Rate limited or overloaded — retry with backoff. Check error.type: rate_limit_exceeded or service_overloaded.", body = ErrorResponse)
+        (status = 429, description = "Rate limited or overloaded — retry with backoff. Check error.type: rate_limit_exceeded, rate_limit_error or service_overloaded.", body = ErrorResponse)
     ),
     security(
         ("api_key" = [])
@@ -752,44 +752,57 @@ pub async fn image_edits(
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         Err(e) => {
-            // Map error to appropriate status code and sanitized message
-            let (status_code, message) = match &e {
-                inference_providers::ImageEditError::EditError(msg) => {
-                    // Check if it's a model not found error
-                    if msg.contains("not found") || msg.contains("does not exist") {
-                        (StatusCode::NOT_FOUND, "Model not found".to_string())
-                    } else {
-                        tracing::warn!("Image edit error: service unavailable");
-                        (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "Image edit failed".to_string(),
-                        )
-                    }
-                }
-                inference_providers::ImageEditError::HttpError { status_code, .. } => {
-                    // Map HTTP status codes appropriately
-                    let code = StatusCode::from_u16(*status_code)
-                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-                    let msg = match code {
-                        StatusCode::NOT_FOUND => "Model not found".to_string(),
-                        StatusCode::BAD_REQUEST => "Invalid request".to_string(),
-                        StatusCode::TOO_MANY_REQUESTS => "Rate limit exceeded".to_string(),
-                        _ => {
-                            tracing::warn!(http_status = *status_code, "Image edit HTTP error");
-                            "Image edit failed".to_string()
-                        }
-                    };
-                    (code, msg)
-                }
-            };
-
+            let (status_code, error_type, message) = image_edit_error_parts(&e);
             (
                 status_code,
-                ResponseJson(ErrorResponse::new(message, "server_error".to_string())),
+                ResponseJson(ErrorResponse::new(message, error_type.to_string())),
             )
                 .into_response()
         }
     }
+}
+
+/// The status, `error.type` and sanitized message of a failed image edit.
+pub(super) fn image_edit_error_parts(
+    e: &inference_providers::ImageEditError,
+) -> (StatusCode, &'static str, String) {
+    // Map error to appropriate status code and sanitized message
+    let (status_code, message) = match e {
+        inference_providers::ImageEditError::EditError(msg) => {
+            // Check if it's a model not found error
+            if msg.contains("not found") || msg.contains("does not exist") {
+                (StatusCode::NOT_FOUND, "Model not found".to_string())
+            } else {
+                tracing::warn!("Image edit error: service unavailable");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Image edit failed".to_string(),
+                )
+            }
+        }
+        inference_providers::ImageEditError::HttpError { status_code, .. } => {
+            // Map HTTP status codes appropriately
+            let code =
+                StatusCode::from_u16(*status_code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let msg = match code {
+                StatusCode::NOT_FOUND => "Model not found".to_string(),
+                StatusCode::BAD_REQUEST => "Invalid request".to_string(),
+                StatusCode::TOO_MANY_REQUESTS => "Rate limit exceeded".to_string(),
+                _ => {
+                    tracing::warn!(http_status = *status_code, "Image edit HTTP error");
+                    "Image edit failed".to_string()
+                }
+            };
+            (code, msg)
+        }
+    };
+    let error_type = match status_code {
+        StatusCode::BAD_REQUEST => "invalid_request_error",
+        StatusCode::NOT_FOUND => "not_found_error",
+        StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
+        _ => "server_error",
+    };
+    (status_code, error_type, message)
 }
 
 /// Stores the provider's signature of `id`, then records the usage of the image.

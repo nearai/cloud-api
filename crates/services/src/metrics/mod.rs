@@ -1,3 +1,4 @@
+#[cfg(any(test, feature = "test-utils"))]
 pub mod capturing;
 pub mod consts;
 
@@ -236,8 +237,10 @@ pub fn tags(pairs: &[(&str, &str)]) -> Vec<String> {
 }
 
 // Mock implementation for testing
+#[cfg(any(test, feature = "test-utils"))]
 pub struct MockMetricsService;
 
+#[cfg(any(test, feature = "test-utils"))]
 #[async_trait]
 impl MetricsServiceTrait for MockMetricsService {
     fn record_latency(&self, _name: &str, _duration: Duration, _tags: &[&str]) {}

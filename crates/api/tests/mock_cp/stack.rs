@@ -8,6 +8,7 @@ use crate::cp::{key, CatalogModelFixture, GrantFixture, MockCp};
 use api::cloud_platform::CloudPlatform;
 use api::middleware::authorize::AuthorizeConfig;
 use cp_client::{CpClient, CpClientConfig};
+use inference_providers::MockProvider;
 use services::metrics::capturing::CapturingMetricsService;
 use services::usage_sink::{install_from_config, Destination, MemorySink, UsageSinkConfig};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -140,7 +141,7 @@ impl Stack {
             metrics.clone(),
         );
 
-        let (pool, provider) = api::init_inference_providers_with_mocks(&config).await;
+        let (pool, provider) = init_inference_providers_with_mocks(&config).await;
 
         let client = Arc::new(
             CpClient::new(
@@ -328,4 +329,58 @@ fn usage_records(sent: &[(Destination, String)]) -> Vec<String> {
         .filter(|(to, _)| matches!(to, Destination::Usage | Destination::UsagePriority))
         .map(|(_, body)| body.clone())
         .collect()
+}
+
+/// A provider pool with one accept-all [`MockProvider`] registered for the models the tests use.
+async fn init_inference_providers_with_mocks(
+    config: &config::ApiConfig,
+) -> (
+    Arc<services::inference_provider_pool::InferenceProviderPool>,
+    Arc<MockProvider>,
+) {
+    let pool = Arc::new(
+        services::inference_provider_pool::InferenceProviderPool::new(
+            None,
+            config.external_providers.clone(),
+        ),
+    );
+
+    // Create a MockProvider that accepts all models (using new_accept_all)
+    let mock_provider = Arc::new(MockProvider::new_accept_all());
+    let mock_provider_trait: Arc<dyn inference_providers::InferenceProvider + Send + Sync> =
+        mock_provider.clone();
+
+    // Register providers for models commonly used in tests
+    let test_models = vec![
+        "Qwen/Qwen3-30B-A3B-Instruct-2507".to_string(),
+        "Qwen/Qwen3-30B-A3B-Instruct-2507-e2e-cache-pricing".to_string(),
+        "Qwen/Qwen3-30B-A3B-Instruct-2507-e2e-high-context-completion".to_string(),
+        "Qwen/Qwen3-30B-A3B-Instruct-2507-e2e-high-context-streaming".to_string(),
+        "Qwen/Qwen3-30B-A3B-Instruct-2507-e2e-aliases".to_string(),
+        "Qwen/Qwen3-30B-A3B-Instruct-2507-e2e-alias-consistency".to_string(),
+        "zai-org/GLM-4.6".to_string(),
+        "nearai/gpt-oss-120b".to_string(),
+        "nearai/gpt-oss-120b-e2e-aliases".to_string(),
+        "dphn/Dolphin-Mistral-24B-Venice-Edition".to_string(),
+        "deepseek-ai/DeepSeek-V3.1".to_string(),
+        "Qwen/Qwen3-Omni-30B-A3B-Instruct".to_string(),
+        "Qwen/Qwen-Image-2512".to_string(),
+        "Qwen/Qwen3-Reranker-0.6B".to_string(),
+        "Qwen/Qwen3-Embedding-0.6B".to_string(),
+        "openai/privacy-filter".to_string(),
+    ];
+
+    let providers: Vec<(
+        String,
+        Arc<dyn inference_providers::InferenceProvider + Send + Sync>,
+    )> = test_models
+        .into_iter()
+        .map(|model_id| (model_id, mock_provider_trait.clone()))
+        .collect();
+
+    pool.register_providers(providers).await;
+
+    tracing::info!("Initialized inference provider pool with MockProvider for testing");
+
+    (pool, mock_provider)
 }

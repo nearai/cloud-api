@@ -1562,7 +1562,7 @@ impl MockProvider {
                 created,
                 model: model.clone(),
                 system_fingerprint: None,
-                choices: vec![crate::TextChoice {
+                choices: vec![crate::models::TextChoice {
                     index: 0,
                     text: part.to_string(),
                     logprobs: None,

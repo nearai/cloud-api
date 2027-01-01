@@ -15,7 +15,7 @@
 //!   timer that fires regardless of health
 //!
 //! Both creation paths (legacy eager in `vllm/mod.rs` and verified lazy in
-//! `services::inference_provider_pool::PoolBackendVerifier`) call [`apply`]
+//! `services::inference_provider_pool::discovery::PoolBackendVerifier`) call [`apply`]
 //! so the configuration cannot drift between them.
 
 use std::time::Duration;

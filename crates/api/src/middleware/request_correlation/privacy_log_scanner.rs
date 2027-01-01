@@ -101,6 +101,18 @@ pub(super) fn assert_production_logs_exclude_forbidden_expressions() {
             "crates/services/src/inference_provider_pool/mod.rs",
             include_str!("../../../../services/src/inference_provider_pool/mod.rs"),
         ),
+        (
+            "crates/services/src/inference_provider_pool/error_classify.rs",
+            include_str!("../../../../services/src/inference_provider_pool/error_classify.rs"),
+        ),
+        (
+            "crates/services/src/inference_provider_pool/discovery.rs",
+            include_str!("../../../../services/src/inference_provider_pool/discovery.rs"),
+        ),
+        (
+            "crates/services/src/inference_provider_pool/refresh.rs",
+            include_str!("../../../../services/src/inference_provider_pool/refresh.rs"),
+        ),
     ];
     let forbidden = [
         "json_data",
@@ -127,6 +139,9 @@ pub(super) fn assert_production_logs_exclude_forbidden_expressions() {
         "crates/api/src/routes/models.rs",
         "crates/services/src/auth/mod.rs",
         "crates/services/src/inference_provider_pool/mod.rs",
+        "crates/services/src/inference_provider_pool/error_classify.rs",
+        "crates/services/src/inference_provider_pool/discovery.rs",
+        "crates/services/src/inference_provider_pool/refresh.rs",
     ];
 
     for (path, source) in sources {

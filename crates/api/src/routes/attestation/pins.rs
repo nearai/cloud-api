@@ -27,15 +27,13 @@ impl AttestedPinsState {
 
 /// Which attested backup-provider trust inputs are live
 ///
-/// Public endpoint, a deliberate and documented exception like
-/// `/v1/attestation/ita-token` (see `build_public_attestation_routes` in
-/// `routes/attestation.rs`). The body is an object keyed by provider name
+/// No API key is needed. The body is an object keyed by provider name
 /// (`tinfoil`, `chutes`). Chutes lists the measurement rows it accepts. Tinfoil
 /// lists whether its router is admitted through its Sigstore release
 /// attestation (`runtime.router_sigstore`) and that models are accepted by
-/// registry project, with no model measurement checked (`models`). It carries
-/// no customer data. The response is rendered once per set of provider trust
-/// versions and served from memory until one changes.
+/// registry project, with no model measurement checked (`models`).
+// Public on purpose: see `build_public_attestation_routes`. It carries no customer
+// data and is rendered once per set of provider trust versions.
 #[utoipa::path(
     get,
     path = "/v1/attestation/pins",

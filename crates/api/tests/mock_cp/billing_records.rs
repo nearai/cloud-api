@@ -608,13 +608,14 @@ async fn a_failed_image_edit_answers_by_the_providers_status() {
     };
     let upstream =
         format!("Provider failed for model '{IMAGE}': size not found, see [URL_REDACTED]");
+    let missing = format!("Provider failed for model '{IMAGE}': model not found");
     let failed = "Image edit failed";
 
     for (sent, status, error_type, message, expected_tries) in [
         (400, 400, "invalid_request_error", upstream.as_str(), 1),
         (413, 413, "invalid_request_error", upstream.as_str(), 1),
         (422, 422, "invalid_request_error", upstream.as_str(), 1),
-        (404, 404, "not_found_error", "Model not found", 1),
+        (404, 404, "not_found_error", missing.as_str(), 1),
         (429, 429, "rate_limit_error", upstream.as_str(), 4),
         (503, 500, "server_error", failed, 4),
         (401, 500, "server_error", failed, 1),

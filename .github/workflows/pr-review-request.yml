@@ -2,6 +2,7 @@ name: PR review request
 
 # Starts `pr-review.yml`, which runs from the default branch. No token, no checkout, no secret: GitHub
 # blocks `pull_request_target` on public repositories by default, so the trigger is its own workflow.
+# It does not run on a PR with merge conflicts: comment `@claude review` once they are resolved.
 
 on:
   pull_request:

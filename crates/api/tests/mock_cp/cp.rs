@@ -334,7 +334,7 @@ pub fn runtime_config(version: u64, settings: Value, poll_secs: u64) -> Value {
         "version": version,
         "settings": section,
         // Long admit limits: a slow test machine must not add a second attempt. See
-        // `Stack::start_with_short_admit_limits`.
+        // `StackOptions::default_admit_limits`.
         "client": {"config_poll_secs": poll_secs, "a_field_this_build_does_not_know": RUNTIME_CONFIG_SECRET,
             "admit_attempt_timeout_ms": 5_000, "admit_total_budget_ms": 15_000},
     })

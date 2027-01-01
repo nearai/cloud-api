@@ -231,6 +231,9 @@ impl ToolCall {
     }
 }
 
+/// The comment a [`ResponseTemplate::with_leading_keepalive`] stream starts with.
+const KEEPALIVE: &[u8] = b": keep-alive\n\n";
+
 /// Template for generating responses
 #[derive(Clone)]
 pub struct ResponseTemplate {
@@ -1813,6 +1816,9 @@ impl crate::InferenceProvider for MockProvider {
         let chat_id_opt = chunks.first().map(|c| c.id.clone());
         if let Some(chat_id) = chat_id_opt {
             let mut accumulated: Vec<u8> = Vec::new();
+            if response_template.leading_keepalive {
+                accumulated.extend_from_slice(KEEPALIVE);
+            }
             for chunk in &chunks {
                 accumulated.extend_from_slice(&Self::mock_chunk_wire_bytes(chunk)?);
             }
@@ -1853,7 +1859,7 @@ impl crate::InferenceProvider for MockProvider {
 
         let keepalive = response_template.leading_keepalive.then(|| {
             Ok(SSEEvent {
-                raw_bytes: Bytes::from_static(b": keep-alive\n\n"),
+                raw_bytes: Bytes::from_static(KEEPALIVE),
                 chunk: None,
                 raw_passthrough: true,
             })

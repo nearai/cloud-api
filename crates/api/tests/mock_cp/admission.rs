@@ -5,7 +5,7 @@
 use crate::admit::AdmitAnswer;
 use crate::common::E2E_QWEN_MODEL_NAME as MODEL;
 use crate::cp::{key, signed_completion_calls, GrantFixture};
-use crate::stack::Stack;
+use crate::stack::{Stack, StackOptions};
 use crate::usage_routes::assert_attributed;
 use cp_client::admit::ErrorCode;
 use serde_json::{json, Value};
@@ -128,7 +128,11 @@ async fn a_platform_outage_is_503_never_401() {
 
 #[tokio::test]
 async fn a_platform_that_answers_too_slowly_is_503_and_fails_closed() {
-    let stack = Stack::start_with_short_admit_limits().await;
+    let stack = Stack::start_with(StackOptions {
+        default_admit_limits: true,
+        ..Default::default()
+    })
+    .await;
     let slow = key("slow");
     stack
         .cp

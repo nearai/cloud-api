@@ -1667,11 +1667,13 @@ async fn test_first_stream_error_is_returned_before_stream() {
     use inference_providers::ProviderTier;
 
     let model_id = "Qwen/Qwen3-30B-A3B-Instruct-2507";
+    const MESSAGE: &str = "Grammar error: unsupported schema keyword";
     // (keep-alive before it, first error of the primary, error the caller gets)
     let cases = [
         (false, Some(400), Some(400)),
         (true, Some(400), Some(400)),
         // Retryable: the fallback serves instead.
+        (false, Some(503), None),
         (true, Some(503), None),
         (true, None, None),
     ];
@@ -1689,7 +1691,7 @@ async fn test_first_stream_error_is_returned_before_stream() {
                 0,
                 CompletionError::HttpError {
                     status_code,
-                    message: "first event failed".to_string(),
+                    message: MESSAGE.to_string(),
                     is_external: true,
                 },
             );
@@ -1724,8 +1726,17 @@ async fn test_first_stream_error_is_returned_before_stream() {
 
         // Then
         match (result, expected) {
-            (Err(CompletionError::HttpError { status_code, .. }), Some(expected)) => {
+            (
+                Err(CompletionError::HttpError {
+                    status_code,
+                    message,
+                    is_external,
+                }),
+                Some(expected),
+            ) => {
                 assert_eq!(status_code, expected, "{case:?}");
+                assert_eq!(message, MESSAGE, "{case:?}");
+                assert!(is_external, "{case:?}");
             }
             (Ok(stream), None) => {
                 let events: Vec<_> = stream.collect().await;
@@ -1740,9 +1751,18 @@ async fn test_first_stream_error_is_returned_before_stream() {
             }
             (result, _) => panic!("{case:?}: {:?}", result.err()),
         }
+        // No chat ID was promoted, so a failed attempt releases only its pending request.
+        if error.is_some() {
+            assert_eq!(primary.pinned_chat_ids(), vec![String::new()], "{case:?}");
+            assert!(primary.unpinned_chat_ids().is_empty(), "{case:?}");
+        }
     }
 }
 
+// ==================== Provider Tests ====================
+
+/// Each backend takes its own API key. A model whose key is missing is skipped without
+/// failing the others.
 #[tokio::test]
 async fn load_external_providers_registers_the_models_that_have_a_key() {
     let models = [

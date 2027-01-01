@@ -35,6 +35,9 @@ pub struct StackOptions {
     pub runtime_config: cp_client::RuntimeConfigOptions,
     /// How long a route waits for its usage record before it responds.
     pub usage_recording_limit: Duration,
+    /// Serve no admit time limits, so the service's own short ones apply, for a test in which
+    /// the platform answers too slowly. The default document serves long ones.
+    pub default_admit_limits: bool,
 }
 
 impl Default for StackOptions {
@@ -52,6 +55,7 @@ impl Default for StackOptions {
             },
             authorize_timeout: Duration::from_millis(500),
             enable_anthropic_messages: false,
+            default_admit_limits: false,
             internal_usage_token: None,
             usage_recording_limit: api::routes::api::USAGE_RECORDING_LIMIT,
             // Quick, so a stack whose first load fails becomes ready within a test's wait.
@@ -86,22 +90,16 @@ impl Stack {
         Self::start_with(StackOptions::default()).await
     }
 
-    /// [`Self::start`] with the short admit limits a service has by default, for a test in
-    /// which the platform answers too slowly.
-    pub async fn start_with_short_admit_limits() -> Self {
-        let options = StackOptions::default();
-        let cp = MockCp::start().await;
-        let mut doc = default_runtime_config();
-        doc["client"]["admit_attempt_timeout_ms"] = 100.into();
-        doc["client"]["admit_total_budget_ms"] = 300.into();
-        cp.runtime_config.serve(doc);
-        cp.catalog(&options.models).await;
-        cp.accept_signature_writes().await;
-        Self::build(cp, options).await
-    }
-
     pub async fn start_with(options: StackOptions) -> Self {
         let cp = MockCp::start().await;
+        if options.default_admit_limits {
+            let mut doc = default_runtime_config();
+            if let Some(client) = doc["client"].as_object_mut() {
+                client.remove("admit_attempt_timeout_ms");
+                client.remove("admit_total_budget_ms");
+            }
+            cp.runtime_config.serve(doc);
+        }
         cp.catalog(&options.models).await;
         cp.accept_signature_writes().await;
         Self::build(cp, options).await

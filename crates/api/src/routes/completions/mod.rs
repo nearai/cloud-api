@@ -511,6 +511,47 @@ fn usage_recording_error() -> Response {
         .into_response()
 }
 
+/// The model `name` stands for, as the caller's organization may use it, or the 404 or 500
+/// that ends the request. Aliases are not resolved. `operation` names the endpoint in the
+/// log line of the 500.
+#[allow(
+    clippy::result_large_err,
+    reason = "Shared route helper returns a complete HTTP error response"
+)]
+async fn find_model(
+    app_state: &AppState,
+    organization_id: Uuid,
+    name: &str,
+    operation: &'static str,
+) -> Result<services::models::ModelWithPricing, Response> {
+    match app_state
+        .models_service
+        .get_model_by_name(name, ModelCaller::Organization(organization_id))
+        .await
+    {
+        Ok(model) => Ok(model),
+        Err(services::models::ModelsError::NotFound(_)) => Err((
+            StatusCode::NOT_FOUND,
+            ResponseJson(ErrorResponse::new(
+                format!("Model '{name}' not found"),
+                "not_found_error".to_string(),
+            )),
+        )
+            .into_response()),
+        Err(_) => {
+            tracing::error!("Failed to resolve model for {operation}");
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ResponseJson(ErrorResponse::new(
+                    "Failed to resolve model".to_string(),
+                    "server_error".to_string(),
+                )),
+            )
+                .into_response())
+        }
+    }
+}
+
 // Helper function to provide detailed error context for multipart parsing failures
 fn analyze_multipart_error(e: &axum::extract::multipart::MultipartError) -> (StatusCode, String) {
     let error_str = e.to_string();

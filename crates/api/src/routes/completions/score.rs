@@ -68,36 +68,10 @@ pub async fn score(
 
     // Resolve model to get UUID for usage tracking - fail fast if not found
     // Models must be registered in the database to be available for use
-    let model = match app_state
-        .models_service
-        .get_model_by_name(
-            &request.model,
-            ModelCaller::Organization(api_key.organization_id),
-        )
-        .await
+    let model = match find_model(&app_state, api_key.organization_id, &request.model, "score").await
     {
         Ok(model) => model,
-        Err(services::models::ModelsError::NotFound(_)) => {
-            return (
-                StatusCode::NOT_FOUND,
-                ResponseJson(ErrorResponse::new(
-                    format!("Model '{}' not found", request.model),
-                    "not_found_error".to_string(),
-                )),
-            )
-                .into_response();
-        }
-        Err(_) => {
-            tracing::error!("Failed to resolve model for score");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                ResponseJson(ErrorResponse::new(
-                    "Failed to resolve model".to_string(),
-                    "server_error".to_string(),
-                )),
-            )
-                .into_response();
-        }
+        Err(response) => return response,
     };
     if encryption_headers.is_e2ee_v4() {
         if let Err(err) = crate::routes::common::require_attestation_for_v4(

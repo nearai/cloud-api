@@ -33,18 +33,3 @@ Enforcement requires a trusted Cloud API backend token and an inference proxy
 that supports the priority header, plus enabled engine priority scheduling.
 Direct customer API-key calls to inference-proxy retain their existing priority.
 Setting a priority does not change gateway or engine configuration.
-
-## Tests
-
-`crates/api/tests/mock_cp/request_priority.rs` grants an organization a priority through the
-mock platform and checks that chat, text and Responses requests, JSON and streaming, carry it to
-the provider, that client-sent priority values are ignored, and that concurrent requests from
-different organizations keep their own priority.
-
-## Rollout validation
-
-Before production rollout, validate the new Cloud API build against staging CVM
-proxies and priority-enabled SGLang: read/write a synthetic org's priority, verify
-its effective engine bucket for JSON and completed SSE calls, repeat after a
-priority update, and check every serving replica. Observe numeric priority counters
-and aggregate engine metrics only. Reset the test org to `0` after validation.

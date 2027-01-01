@@ -1,6 +1,6 @@
 # Tinfoil router trust
 
-Cloud API sends Tinfoil-backed requests only to a router whose SEV-SNP attestation verifies and whose Sigstore release attestation vouches for it. The router report shows `pin_source: "sigstore_atc"`: the ATC bundle for the router carried a release attestation that met three conditions. (1) It verifies offline against the Sigstore public-good root. (2) It was signed by GitHub Actions running `.github/workflows/tinfoil-release-publish.yml` in `tinfoilsh/confidential-model-router` at a tag. (3) Its signed `snp_measurement` equals the router's live, AMD-verified measurement, and its subject digest equals the ATC `digest`.
+Cloud API sends Tinfoil-backed requests only to a router whose SEV-SNP attestation verifies and whose Sigstore release attestation vouches for it. The router report shows `pin_source: "sigstore_atc"`: the ATC bundle for the router carried a release attestation that met three conditions. (1) It verifies offline against the Sigstore public-good root. (2) It was signed by GitHub Actions running `tinfoilsh/confidential-model-router/.github/workflows/tinfoil-release-publish.yml` at a tag. (3) Its signed `snp_measurement` equals the router's live, AMD-verified measurement, and its subject digest equals the ATC `digest`.
 
 The SNP report chain, the debug policy, the minimum TCB, the binding of the report to the router's TLS key, and the router's domain checks run first. There are no served or compiled router measurements.
 

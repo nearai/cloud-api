@@ -366,6 +366,7 @@ async fn a_first_upstream_error_is_an_http_error_before_the_stream_starts() {
 }
 
 /// The first upstream chunk is forwarded as it arrived, not re-serialized from the typed form.
+/// A keep-alive before it is forwarded too, and does not hide which provider is serving.
 #[tokio::test]
 async fn the_first_upstream_chunk_is_forwarded_unmodified() {
     let stack = Stack::start().await;
@@ -373,7 +374,7 @@ async fn the_first_upstream_chunk_is_forwarded_unmodified() {
     stack
         .provider
         .when(RequestMatcher::Any)
-        .respond_with(ResponseTemplate::new("first second"))
+        .respond_with(ResponseTemplate::new("first second").with_leading_keepalive())
         .await;
 
     let response = stack
@@ -386,7 +387,9 @@ async fn the_first_upstream_chunk_is_forwarded_unmodified() {
         )
         .await;
     assert_eq!(response.status_code(), 200, "{}", response.text());
+    assert!(response.maybe_header("x-serving-provider").is_some());
     let text = response.text();
+    assert!(text.starts_with(": keep-alive\n\ndata: "), "{text}");
     let first = text
         .lines()
         .find_map(|line| line.strip_prefix("data: "))
@@ -398,4 +401,19 @@ async fn the_first_upstream_chunk_is_forwarded_unmodified() {
         "the provider's raw first chunk bypasses typed re-serialization"
     );
     assert!(chunk.get("error").is_none());
+
+    // Text completions reshape every chunk, so the keep-alive is not forwarded there.
+    let response = stack
+        .post_once(
+            &key,
+            "/v1/completions",
+            json!({"model": MODEL, "prompt": "hello", "stream": true}),
+        )
+        .await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    assert!(response.maybe_header("x-serving-provider").is_some());
+    let text = response.text();
+    assert!(text.starts_with("data: "), "{text}");
+    assert!(!text.contains("keep-alive"), "{text}");
+    assert_eq!(chunks(&text)[0]["choices"][0]["text"], "first");
 }

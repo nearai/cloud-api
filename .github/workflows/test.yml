@@ -128,9 +128,10 @@ jobs:
     - name: Run cargo clippy
       run: cargo clippy --all-targets --all-features -- -D warnings
 
-    # Clippy above turns every feature on. This is the build that ships: no test features.
-    - name: Check default features
-      run: cargo check --workspace
+    # Clippy above turns every feature on and builds for debug. This is the build that ships:
+    # no test features, and the code that only a release build has.
+    - name: Check the release build
+      run: cargo check --workspace --release
 
     - name: Dependency guards
       run: bash scripts/check_dep_guards.sh

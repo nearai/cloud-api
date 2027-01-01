@@ -579,6 +579,109 @@ fn check_encryption_envelope(
     Ok(encryption_headers)
 }
 
+/// The two routes that rank text, named as their logs and error messages name them.
+#[derive(Clone, Copy)]
+enum RankingRoute {
+    Rerank,
+    Score,
+}
+
+/// The response to a failed rerank or score call, logged under the route's name.
+fn ranking_error_response(
+    route: RankingRoute,
+    error: services::completions::ports::CompletionError,
+    model: &str,
+    encryption_headers: &crate::routes::common::EncryptionHeaders,
+) -> Response {
+    use services::completions::ports::CompletionError;
+    let (title, name, activity) = match route {
+        RankingRoute::Rerank => ("Rerank", "rerank", "Reranking"),
+        RankingRoute::Score => ("Score", "score", "Scoring"),
+    };
+
+    if let CompletionError::E2eeReplay(msg) = error {
+        tracing::warn!(model = %model, "{title} E2EE replay rejected");
+        return (
+            StatusCode::BAD_REQUEST,
+            ResponseJson(ErrorResponse::with_code(
+                msg,
+                "invalid_request_error".to_string(),
+                "e2ee_replay".to_string(),
+            )),
+        )
+            .into_response();
+    }
+    let (status_code, error_type, message) = match error {
+        CompletionError::RateLimitExceeded(msg) => {
+            tracing::warn!("Provider rate limited {name}");
+            (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", msg)
+        }
+        CompletionError::ProviderError {
+            status_code,
+            message,
+        } => {
+            if let Some(response) =
+                chat::ephemeral_recovery_response(status_code, &message, encryption_headers)
+            {
+                return response;
+            }
+
+            let classified = embeddings::classify_rerank_or_score_provider_error(
+                encryption_headers.is_e2ee_v4(),
+                status_code,
+                message.clone(),
+                match route {
+                    RankingRoute::Rerank => "Reranking failed. Please try again later.",
+                    RankingRoute::Score => "Scoring failed. Please try again later.",
+                },
+            );
+            if classified.0.is_client_error() {
+                tracing::warn!(
+                    model = %model,
+                    upstream_status = status_code,
+                    error_message_len = message.len(),
+                    "{title} rejected by upstream with client error"
+                );
+            } else {
+                tracing::error!(
+                    model = %model,
+                    upstream_status = status_code,
+                    error_message_len = message.len(),
+                    "{title} provider error"
+                );
+            }
+            classified
+        }
+        CompletionError::InvalidModel(msg) => {
+            tracing::warn!("{title} model not found");
+            (StatusCode::NOT_FOUND, "not_found_error", msg)
+        }
+        CompletionError::ServiceOverloaded(_) => {
+            tracing::warn!("{title} service overloaded");
+            (
+                crate::routes::common::status_overloaded(),
+                "service_overloaded",
+                "All inference backends are overloaded. Please retry with exponential backoff."
+                    .to_string(),
+            )
+        }
+        _ => {
+            tracing::error!("Unexpected {name} error");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                format!("{activity} failed"),
+            )
+        }
+    };
+
+    (
+        status_code,
+        ResponseJson(ErrorResponse::new(message, error_type.to_string())),
+    )
+        .into_response()
+}
+
 // Helper function to provide detailed error context for multipart parsing failures
 fn analyze_multipart_error(e: &axum::extract::multipart::MultipartError) -> (StatusCode, String) {
     let error_str = e.to_string();

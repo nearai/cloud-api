@@ -200,86 +200,11 @@ pub async fn score(
                 ResponseJson(response).into_response()
             }
         }
-        Err(e) => {
-            if let services::completions::ports::CompletionError::E2eeReplay(msg) = e {
-                tracing::warn!(model = %request.model, "Score E2EE replay rejected");
-                return (
-                    StatusCode::BAD_REQUEST,
-                    ResponseJson(ErrorResponse::with_code(
-                        msg,
-                        "invalid_request_error".to_string(),
-                        "e2ee_replay".to_string(),
-                    )),
-                )
-                    .into_response();
-            }
-            let (status_code, error_type, message) = match e {
-                services::completions::ports::CompletionError::RateLimitExceeded(msg) => {
-                    tracing::warn!("Provider rate limited score");
-                    (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", msg)
-                }
-                services::completions::ports::CompletionError::ProviderError {
-                    status_code,
-                    message,
-                } => {
-                    if let Some(response) = super::chat::ephemeral_recovery_response(
-                        status_code,
-                        &message,
-                        &encryption_headers,
-                    ) {
-                        return response;
-                    }
-
-                    let classified = super::embeddings::classify_rerank_or_score_provider_error(
-                        encryption_headers.is_e2ee_v4(),
-                        status_code,
-                        message.clone(),
-                        "Scoring failed. Please try again later.",
-                    );
-                    if classified.0.is_client_error() {
-                        tracing::warn!(
-                            model = %request.model,
-                            upstream_status = status_code,
-                            error_message_len = message.len(),
-                            "Score rejected by upstream with client error"
-                        );
-                    } else {
-                        tracing::error!(
-                            model = %request.model,
-                            upstream_status = status_code,
-                            error_message_len = message.len(),
-                            "Score provider error"
-                        );
-                    }
-                    classified
-                }
-                services::completions::ports::CompletionError::InvalidModel(msg) => {
-                    tracing::warn!("Score model not found");
-                    (StatusCode::NOT_FOUND, "not_found_error", msg)
-                }
-                services::completions::ports::CompletionError::ServiceOverloaded(_) => {
-                    tracing::warn!("Score service overloaded");
-                    (
-                        crate::routes::common::status_overloaded(),
-                        "service_overloaded",
-                        "All inference backends are overloaded. Please retry with exponential backoff.".to_string(),
-                    )
-                }
-                _ => {
-                    tracing::error!("Unexpected score error");
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "server_error",
-                        "Scoring failed".to_string(),
-                    )
-                }
-            };
-
-            (
-                status_code,
-                ResponseJson(ErrorResponse::new(message, error_type.to_string())),
-            )
-                .into_response()
-        }
+        Err(error) => ranking_error_response(
+            RankingRoute::Score,
+            error,
+            &request.model,
+            &encryption_headers,
+        ),
     }
 }

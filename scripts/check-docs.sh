@@ -28,7 +28,7 @@ limits='
 230 docs/chutes-public-key-routing.md
 310 docs/external-provider-routing.md
 1990 docs/jev-systemone.md
-2300 docs/local-development.md
+2220 docs/local-development.md
 490 docs/model-pricing-notices.md
 310 docs/organization-request-priority.md
 910 docs/privacy-signatures.md

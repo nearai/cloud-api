@@ -309,8 +309,4 @@ server:
 ./test_signature.sh http://localhost:3000 "$API_KEY"
 ```
 
-Manual scripts against a running deployment, not run by CI:
-
-- `scripts/eval_prefix_cache.py` sends batches of requests that share a system prompt and reports the prefix cache hit rate per backend; run it to compare routing changes (`API_URL`, `API_KEY`, `MODEL`).
-- `scripts/test_prefix_routing.py` checks that requests with the same system prompt reach the same backend and that signature fetch works for every completion, streaming and not; run it after a change to routing or signature pinning (`API_KEY`, `API_URL`, `MODEL`).
-- `scripts/openai_pricing_catalog.py` audits, or with an admin token applies, the direct-OpenAI text pricing catalog from `config/openai_text_pricing.v1.json`; read-only unless told otherwise, run it to compare the catalog with the manifest.
+Run by hand, not by CI: `scripts/openai_pricing_catalog.py` audits, or with an admin token applies, the direct-OpenAI text pricing catalog from `config/openai_text_pricing.v1.json`; read-only unless told otherwise, run it to compare the catalog with the manifest.

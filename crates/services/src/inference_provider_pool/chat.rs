@@ -4,14 +4,18 @@ use super::*;
 use crate::common::encryption_headers;
 use inference_providers::models::CompletionError;
 use inference_providers::{ChatCompletionParams, StreamingResult, StreamingResultExt};
+use std::collections::HashMap;
 
 /// Carry the routing pin to the provider for backend-key affinity. The NEAR
 /// provider strips it in `prepare_encryption_headers` before serialising,
 /// Chutes strips it in `request_body`, and the external provider strips it in
 /// `strip_internal_keys`, so it never reaches an upstream request body.
-fn reinsert_pubkey_pin(params: &mut ChatCompletionParams, pub_key: Option<&str>) {
+pub(super) fn reinsert_pubkey_pin(
+    extra: &mut HashMap<String, serde_json::Value>,
+    pub_key: Option<&str>,
+) {
     if let Some(pub_key) = pub_key {
-        params.extra.insert(
+        extra.insert(
             encryption_headers::MODEL_PUB_KEY.to_string(),
             serde_json::Value::String(pub_key.to_string()),
         );
@@ -24,6 +28,44 @@ fn reinsert_pubkey_pin(params: &mut ChatCompletionParams, pub_key: Option<&str>)
 /// the first data chunk; the cap stops a misbehaving upstream from stalling
 /// stream return or growing the stash unbounded (issue #701).
 const MAX_LEADING_CONTROL_EVENTS: usize = 32;
+
+/// Read up to the first parsed chunk of `stream` and return it whole.
+///
+/// Control events (blank lines, comments — no parsed chunk) may precede the
+/// first data chunk. They are consumed and stashed so the peek sees what
+/// follows them, then re-attached in order since their raw bytes are part of
+/// the signed stream (issue #701). Bounded by MAX_LEADING_CONTROL_EVENTS so a
+/// keepalive-only upstream can't stall stream return or grow the stash
+/// unbounded — past the cap the routing wrapper can still discover the ID
+/// during consumption.
+///
+/// An error that follows the control events is returned if `fails_on` accepts
+/// it, and otherwise stays in the stream.
+async fn peek_past_control_events(
+    stream: StreamingResult,
+    fails_on: impl Fn(&CompletionError) -> bool,
+) -> Result<StreamingResult, CompletionError> {
+    use futures::StreamExt as _;
+    let mut peekable = StreamingResultExt::peekable(stream);
+    let mut leading_control = Vec::new();
+    while leading_control.len() < MAX_LEADING_CONTROL_EVENTS
+        && matches!(peekable.peek().await, Some(Ok(event)) if event.chunk.is_none())
+    {
+        if let Some(event) = peekable.next().await {
+            leading_control.push(event);
+        }
+    }
+    if let Some(Err(error)) = peekable.peek().await {
+        if fails_on(error) {
+            return Err(error.clone());
+        }
+    }
+    Ok(if leading_control.is_empty() {
+        Box::pin(peekable)
+    } else {
+        Box::pin(futures::stream::iter(leading_control).chain(peekable))
+    })
+}
 
 impl InferenceProviderPool {
     pub async fn chat_completion_stream(
@@ -72,7 +114,7 @@ impl InferenceProviderPool {
             .await;
 
         let mut params_for_provider = params.clone();
-        reinsert_pubkey_pin(&mut params_for_provider, model_pub_key_str.as_deref());
+        reinsert_pubkey_pin(&mut params_for_provider.extra, model_pub_key_str.as_deref());
 
         tracing::debug!(
             model = %model_id,
@@ -86,7 +128,11 @@ impl InferenceProviderPool {
                 model_pub_key,
                 needs_client_e2ee,
                 is_e2ee_v4,
-                params.extra.get(encryption_headers::KEY_MODE).and_then(|mode| mode.as_str()) == Some("ephemeral"),
+                params
+                    .extra
+                    .get(encryption_headers::KEY_MODE)
+                    .and_then(|mode| mode.as_str())
+                    == Some("ephemeral"),
                 &hints,
                 |provider| {
                     let params = params_for_provider.clone();
@@ -102,27 +148,11 @@ impl InferenceProviderPool {
                             provider.clone(),
                             request_hash.clone(),
                         );
-                        let mut peekable = StreamingResultExt::peekable(stream);
-                        let mut leading_control = Vec::new();
-                        use futures::StreamExt as _;
-                        while leading_control.len() < MAX_LEADING_CONTROL_EVENTS
-                            && matches!(peekable.peek().await, Some(Ok(event)) if event.chunk.is_none())
-                        {
-                            if let Some(event) = peekable.next().await {
-                                leading_control.push(event);
-                            }
-                        }
-                        if let Some(Err(error)) = peekable.peek().await {
-                            if Self::classify_retry_decision(error).starts_with("retryable_") {
-                                return Err(error.clone());
-                            }
-                        }
+                        let primed = peek_past_control_events(stream, |error| {
+                            Self::classify_retry_decision(error).starts_with("retryable_")
+                        })
+                        .await?;
                         unclaimed.disarm();
-                        let primed: StreamingResult = if leading_control.is_empty() {
-                            Box::pin(peekable)
-                        } else {
-                            Box::pin(futures::stream::iter(leading_control).chain(peekable))
-                        };
                         Ok(primed)
                     }
                 },
@@ -158,38 +188,7 @@ impl InferenceProviderPool {
 
         let pending = route_limits::UnclaimedStream::new(provider, request_hash);
         let stream = pending.track(stream, self.clone());
-        let mut peekable = StreamingResultExt::peekable(stream);
-
-        // Control events (blank lines, comments — no parsed chunk) may
-        // precede the first data chunk. Consume and stash them so the peek
-        // below sees the first parsed chunk; they are re-attached in order
-        // since their raw bytes are part of the signed stream (issue #701).
-        // Bounded by MAX_LEADING_CONTROL_EVENTS so a keepalive-only upstream
-        // can't stall stream return or grow the stash unbounded — past the
-        // cap the routing wrapper can still discover the ID during consumption.
-        let mut leading_control: Vec<Result<inference_providers::SSEEvent, CompletionError>> =
-            Vec::new();
-        {
-            use futures::StreamExt as _;
-            while leading_control.len() < MAX_LEADING_CONTROL_EVENTS
-                && matches!(peekable.peek().await, Some(Ok(event)) if event.chunk.is_none())
-            {
-                if let Some(ev) = peekable.next().await {
-                    leading_control.push(ev);
-                }
-            }
-        }
-
-        if let Some(Err(error)) = peekable.peek().await {
-            return Err(error.clone());
-        }
-
-        let stream: StreamingResult = if leading_control.is_empty() {
-            Box::pin(peekable)
-        } else {
-            use futures::StreamExt as _;
-            Box::pin(futures::stream::iter(leading_control).chain(peekable))
-        };
+        let stream = peek_past_control_events(stream, |_| true).await?;
         Ok(AttributedChatCompletionStream {
             stream,
             provider_attribution,
@@ -265,7 +264,7 @@ impl InferenceProviderPool {
             .and_then(|v| v.as_str())
             .is_some_and(|v| v.trim() == "4");
         let mut params_for_provider = params.clone();
-        reinsert_pubkey_pin(&mut params_for_provider, model_pub_key_str.as_deref());
+        reinsert_pubkey_pin(&mut params_for_provider.extra, model_pub_key_str.as_deref());
 
         let served = self
             .retry_with_fallback_inner(

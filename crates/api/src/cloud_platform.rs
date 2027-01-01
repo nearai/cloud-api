@@ -101,8 +101,8 @@ fn malformed_key() -> Response {
 /// per-key request rate limit of the inference endpoints, so a gateway can call it
 /// once per request; admission control is the gateway's job.
 ///
-/// A key that fails the format check (`sk-` and 35 characters,
-/// `services::common::is_valid_api_key_format`) is refused here without a call.
+/// A key that fails the format check (`sk-` and 35 characters) is refused here
+/// without a call.
 #[utoipa::path(
     post,
     path = "/v1/check_api_key",

@@ -37,33 +37,22 @@ pub async fn score(
 
     // Extract and validate encryption headers before body validation so E2EE v4
     // outer envelopes without plaintext text_1/text_2 are validated strictly.
-    let encryption_headers = match crate::routes::common::validate_non_chat_v4_encryption_headers(
-        &headers,
-        app_state.config.min_e2ee_version,
-        Some(app_state.metrics_service.as_ref()),
-    ) {
-        Ok(headers) => headers,
-        Err(err) => return err.into_response(),
-    };
-
-    if encryption_headers.is_e2ee_v4() {
-        if let Err(err) = crate::routes::common::reject_auto_redact_for_v4(&headers) {
-            return err.into_response();
+    let encryption_headers =
+        match check_encryption_envelope(&app_state, &headers, &body_hash.body_bytes) {
+            Ok(headers) => headers,
+            Err(response) => return response,
+        };
+    if !encryption_headers.is_e2ee_v4() {
+        if let Err(error) = request.validate() {
+            return (
+                StatusCode::BAD_REQUEST,
+                ResponseJson(ErrorResponse::new(
+                    error,
+                    "invalid_request_error".to_string(),
+                )),
+            )
+                .into_response();
         }
-        if let Err(err) =
-            crate::routes::common::validate_e2ee_v4_outer_envelope(&body_hash.body_bytes, false)
-        {
-            return err.into_response();
-        }
-    } else if let Err(error) = request.validate() {
-        return (
-            StatusCode::BAD_REQUEST,
-            ResponseJson(ErrorResponse::new(
-                error,
-                "invalid_request_error".to_string(),
-            )),
-        )
-            .into_response();
     }
 
     // Resolve model to get UUID for usage tracking - fail fast if not found

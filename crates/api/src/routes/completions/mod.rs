@@ -552,6 +552,33 @@ async fn find_model(
     }
 }
 
+/// The encryption headers of a route that takes an E2EE v4 envelope in place of its plain
+/// body. For v4 the outer envelope is checked here; a plain body is the caller's to validate.
+#[allow(
+    clippy::result_large_err,
+    reason = "Shared route helper returns a complete HTTP error response"
+)]
+fn check_encryption_envelope(
+    app_state: &AppState,
+    headers: &header::HeaderMap,
+    body: &[u8],
+) -> Result<crate::routes::common::EncryptionHeaders, Response> {
+    let encryption_headers = crate::routes::common::validate_non_chat_v4_encryption_headers(
+        headers,
+        app_state.config.min_e2ee_version,
+        Some(app_state.metrics_service.as_ref()),
+    )
+    .map_err(IntoResponse::into_response)?;
+
+    if encryption_headers.is_e2ee_v4() {
+        crate::routes::common::reject_auto_redact_for_v4(headers)
+            .map_err(IntoResponse::into_response)?;
+        crate::routes::common::validate_e2ee_v4_outer_envelope(body, false)
+            .map_err(IntoResponse::into_response)?;
+    }
+    Ok(encryption_headers)
+}
+
 // Helper function to provide detailed error context for multipart parsing failures
 fn analyze_multipart_error(e: &axum::extract::multipart::MultipartError) -> (StatusCode, String) {
     let error_str = e.to_string();

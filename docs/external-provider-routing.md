@@ -42,3 +42,5 @@ OpenRouter's [`zdr` filter](https://openrouter.ai/docs/guides/features/zdr)
 restricts inference routing to eligible endpoints and fails if none are available.
 It does not describe Cloud API conversation storage or separate plugin/tool
 retention policies.
+
+Apply the policy to every provider configuration serving the model.

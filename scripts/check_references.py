@@ -76,10 +76,15 @@ def self_test():
     return [] if found == wanted else [f"self-test found {found}, not {wanted}"]
 
 
-if sys.argv[1:] == ["--self-test"]:
-    result = self_test()
-else:
-    os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-    result = find_problems()
-print(*result, sep="\n", end="\n" if result else "")
-sys.exit(bool(result))
+def main():
+    if sys.argv[1:] == ["--self-test"]:
+        result = self_test()
+    else:
+        os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+        result = find_problems()
+    print(*result, sep="\n", end="\n" if result else "")
+    return bool(result)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -159,36 +159,16 @@ pub async fn embeddings(
     );
 
     // Resolve model to get UUID for usage tracking
-    let model = match app_state
-        .models_service
-        .get_model_by_name(
-            &model_name,
-            ModelCaller::Organization(api_key.organization_id),
-        )
-        .await
+    let model = match find_model(
+        &app_state,
+        api_key.organization_id,
+        &model_name,
+        "embeddings",
+    )
+    .await
     {
         Ok(model) => model,
-        Err(services::models::ModelsError::NotFound(_)) => {
-            return (
-                StatusCode::NOT_FOUND,
-                ResponseJson(ErrorResponse::new(
-                    format!("Model '{}' not found", model_name),
-                    "not_found_error".to_string(),
-                )),
-            )
-                .into_response();
-        }
-        Err(_) => {
-            tracing::error!("Failed to resolve model for embeddings");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                ResponseJson(ErrorResponse::new(
-                    "Failed to resolve model".to_string(),
-                    "server_error".to_string(),
-                )),
-            )
-                .into_response();
-        }
+        Err(response) => return response,
     };
     let organization_id = api_key.organization_id;
 
@@ -343,11 +323,8 @@ pub async fn embeddings(
                 );
                 let token_count = billing::require_positive_units(token_count)?;
 
-                // Record usage synchronously
-                let inference_id = usage_ticket.request_id();
                 let usage_request = services::usage::RecordUsageServiceRequest {
                     input_tokens: token_count,
-                    inference_id: Some(inference_id),
                     provider_request_id: embedding_id.clone(),
                     stop_reason: Some(services::usage::StopReason::Completed),
                     ..services::usage::RecordUsageServiceRequest::base(
@@ -372,19 +349,16 @@ pub async fn embeddings(
                 Err(response) => return response,
             };
 
-            if services::usage_sink::record(usage_request, usage_ticket, &model.model_name)
-                .await
-                .is_err()
+            if let Err(response) = record_usage_before_response(
+                usage_request,
+                "embeddings",
+                usage_ticket,
+                &model.model_name,
+                app_state.usage_recording_limit,
+            )
+            .await
             {
-                tracing::error!("Failed to record embeddings usage");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    ResponseJson(ErrorResponse::new(
-                        "Failed to record usage - please retry".to_string(),
-                        "server_error".to_string(),
-                    )),
-                )
-                    .into_response();
+                return response;
             }
 
             if api_key.gateway_profile.is_some() {

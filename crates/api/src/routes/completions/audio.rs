@@ -246,9 +246,6 @@ pub async fn audio_transcriptions(
         .await;
     match result {
         Ok(response) => {
-            // Record usage for audio transcription SYNCHRONOUSLY before returning response
-            // Critical for financial accuracy: if usage recording fails, client gets 500 error
-            // rather than 200 success. This prevents lost revenue and maintains audit trail.
             // Bill by audio duration in seconds (use input_tokens field)
             let workspace_id = api_key.workspace_id;
 
@@ -260,10 +257,8 @@ pub async fn audio_transcriptions(
                 }
             };
 
-            let inference_id = usage_ticket.request_id();
             let usage_request = services::usage::RecordUsageServiceRequest {
                 input_tokens: duration_seconds, // Bill by duration in seconds
-                inference_id: Some(inference_id),
                 stop_reason: Some(services::usage::StopReason::Completed),
                 ..services::usage::RecordUsageServiceRequest::base(
                     organization_id,
@@ -271,24 +266,16 @@ pub async fn audio_transcriptions(
                 )
             };
 
-            // Publish usage synchronously - fail the request if publishing fails
-            if services::usage_sink::record(usage_request, usage_ticket, &model.model_name)
-                .await
-                .is_err()
+            if let Err(response) = record_usage_before_response(
+                usage_request,
+                "audio transcription",
+                usage_ticket,
+                &model.model_name,
+                app_state.usage_recording_limit,
+            )
+            .await
             {
-                tracing::error!(
-                    %organization_id,
-                    %workspace_id,
-                    "Failed to publish audio transcription usage"
-                );
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    ResponseJson(ErrorResponse::new(
-                        "Failed to record usage - please retry".to_string(),
-                        "server_error".to_string(),
-                    )),
-                )
-                    .into_response();
+                return response;
             }
 
             tracing::info!(

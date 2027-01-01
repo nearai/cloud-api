@@ -209,16 +209,13 @@ pub async fn image_generations(
             }
             let provider_request_id = response_with_bytes.response.id.clone();
 
-            let inference_id = usage_ticket.request_id();
-
-            let mut usage_request = build_image_usage_request(ImageUsageRecord {
+            let usage_request = build_image_usage_request(ImageUsageRecord {
                 organization_id,
                 provider_request_id: &provider_request_id,
                 image_count,
                 provider_attribution,
                 inference_type: services::usage::InferenceType::ImageGeneration,
             });
-            usage_request.inference_id = Some(inference_id);
 
             if api_key.gateway_profile.is_some() {
                 let usage = record_usage_before_response(
@@ -722,16 +719,13 @@ pub async fn image_edits(
             }
             let provider_request_id = response_with_bytes.response.id.clone();
 
-            let inference_id = usage_ticket.request_id();
-
-            let mut usage_request = build_image_usage_request(ImageUsageRecord {
+            let usage_request = build_image_usage_request(ImageUsageRecord {
                 organization_id,
                 provider_request_id: &provider_request_id,
                 image_count,
                 provider_attribution,
                 inference_type: services::usage::InferenceType::ImageEdit,
             });
-            usage_request.inference_id = Some(inference_id);
             // Store attestation signature for image edit (same pattern as image generation)
             if let Err(response) = sign_and_record_usage(
                 app_state.attestation_service.clone(),

@@ -381,7 +381,7 @@ where
 
         let usage_ticket = self.usage_ticket.clone();
         let model_name = self.model_name.clone();
-        // The id the usage is recorded under: the request's.
+        // The id the usage is recorded under, for the logs.
         let inference_id = usage_ticket.request_id();
 
         // Create span with full context for async task
@@ -498,7 +498,6 @@ where
                         provider_service_tier,
                         ttft_ms,
                         avg_itl_ms,
-                        inference_id: Some(inference_id),
                         provider_request_id: chat_id,
                         stop_reason,
                         provider_attribution,

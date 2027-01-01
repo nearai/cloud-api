@@ -292,8 +292,6 @@ pub async fn rerank(
                 apply_rerank_response_options(&request, &mut response);
             }
 
-            // Record usage for rerank SYNCHRONOUSLY to ensure billing accuracy
-            // This is critical for revenue tracking and must complete before returning response
             let organization_id = api_key.organization_id;
             let token_count = response
                 .usage

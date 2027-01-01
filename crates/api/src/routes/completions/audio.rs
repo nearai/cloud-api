@@ -246,9 +246,6 @@ pub async fn audio_transcriptions(
         .await;
     match result {
         Ok(response) => {
-            // Record usage for audio transcription SYNCHRONOUSLY before returning response
-            // Critical for financial accuracy: if usage recording fails, client gets 500 error
-            // rather than 200 success. This prevents lost revenue and maintains audit trail.
             // Bill by audio duration in seconds (use input_tokens field)
             let workspace_id = api_key.workspace_id;
 

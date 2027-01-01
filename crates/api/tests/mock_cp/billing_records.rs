@@ -777,3 +777,27 @@ async fn a_pre_response_route_delivers_when_its_publish_outlasts_its_limit() {
         assert_eq!(record["payload"]["status"], "ok");
     }
 }
+
+/// The limit is for the whole wait, not for each try: a record refused late leaves the second
+/// try only the time that is left, and the response does not wait for it beyond that.
+#[tokio::test]
+async fn a_retry_does_not_extend_the_wait_of_a_pre_response_route() {
+    let stack = Stack::start_with(StackOptions {
+        models: vec![CatalogModelFixture::listed(RERANKER, 1_000_000, 0)],
+        usage_recording_limit: std::time::Duration::from_millis(1_000),
+        ..StackOptions::default()
+    })
+    .await;
+    let (key, _) = stack.tenant("lateretry").await;
+    stack.usage.spill_down.store(true, Ordering::SeqCst);
+    stack.usage.fail_next_usage.store(1, Ordering::SeqCst);
+    // Refused at 0.7 s, published by the second try at 1.4 s.
+    stack.usage.delay_ms.store(700, Ordering::SeqCst);
+    let response = Rerank.send(&stack, &key).await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    assert!(
+        stack.usage.sent().is_empty(),
+        "the response waited for the second try"
+    );
+    stack.published_exactly(1).await;
+}

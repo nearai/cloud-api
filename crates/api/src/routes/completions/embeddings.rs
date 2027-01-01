@@ -343,7 +343,6 @@ pub async fn embeddings(
                 );
                 let token_count = billing::require_positive_units(token_count)?;
 
-                // Record usage synchronously
                 let inference_id = usage_ticket.request_id();
                 let usage_request = services::usage::RecordUsageServiceRequest {
                     input_tokens: token_count,

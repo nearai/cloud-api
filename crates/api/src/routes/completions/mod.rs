@@ -390,9 +390,9 @@ fn build_image_usage_request(
     }
 }
 
-/// Complete a bounded idempotent usage write before returning a billable 200.
-/// The second attempt handles a transient write failure or timeout, but a
-/// process-local task is not enough to establish a billing record.
+/// Record usage before returning a billable 200, holding the response for at most `limit` in
+/// all. A refused record is sent once more; refused twice, the request fails. When only the
+/// limit runs out, the publish goes on and the response is delivered.
 #[allow(
     clippy::result_large_err,
     reason = "Shared route helper returns a complete HTTP error response"
@@ -414,10 +414,11 @@ pub(super) async fn record_usage_before_response(
         return Err(usage_recording_error());
     };
 
+    let deadline = tokio::time::Instant::now() + limit;
     let counted_ticket = usage_ticket.clone();
     // Decided and built once: both attempts send the same bytes.
-    let planned = tokio::time::timeout(
-        limit,
+    let planned = tokio::time::timeout_at(
+        deadline,
         services::usage_sink::plan(request.clone(), usage_ticket, model_name),
     )
     .await;
@@ -437,8 +438,8 @@ pub(super) async fn record_usage_before_response(
     };
 
     for attempt in 1..=2 {
-        let failure_kind = match tokio::time::timeout(
-            limit,
+        let failure_kind = match tokio::time::timeout_at(
+            deadline,
             // The publish runs on its own task with its whole budget (topic retries, then the
             // spill queue, about 55 s); this limit bounds only how long the route waits. A
             // publish that fails outright inside the limit gets one more try.

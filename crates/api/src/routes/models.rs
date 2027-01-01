@@ -166,7 +166,6 @@ pub async fn list_models(
                     .map(crate::routes::common::format_deprecation_date),
                 successor_model_id: model.successor_model_name,
                 openrouter_slug: model.openrouter_slug,
-                is_listed: None,
             },
         })
         .collect();
@@ -299,7 +298,6 @@ pub async fn get_model_by_name(
                 .map(crate::routes::common::format_deprecation_date),
             successor_model_id: model.successor_model_name,
             openrouter_slug: model.openrouter_slug,
-            is_listed: None,
         },
     };
 

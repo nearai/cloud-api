@@ -1,3 +1,5 @@
+//! Verified backend clients and channel binding.
+
 use super::*;
 use crate::attestation::BackendAttestationVerifier;
 use inference_providers::nearai;

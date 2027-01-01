@@ -1,3 +1,5 @@
+//! Candidate selection and the retry loop.
+
 use super::error_classify::{
     record_provider_attempt, ProviderAttemptMetric, ProviderAttemptResult,
 };

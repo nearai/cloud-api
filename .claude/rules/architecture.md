@@ -53,15 +53,11 @@ Runtime-changeable config is served by cloud-platform (`GET /v1/internal/runtime
 
 ## Split modules
 
-Put a change in the file that owns the concern; test files are not listed.
-
-- `crates/services/src/inference_provider_pool/`: `mod.rs`: the pool struct, provider registration, signing keys, attestation reports; `chat.rs` / `non_chat.rs`: chat completion entry points / every other modality; `failover.rs`: candidate selection and the retry loop; `error_classify.rs`: retry decisions, error sanitizing, attempt metrics; `context_routing.rs`: input estimate and context-window routing; `body_size.rs`: input estimate counted while a request body is parsed; `route_limits.rs`: the per-candidate attempt bound; `provider_attribution.rs`: result types that name the serving provider; `external.rs`: external and attested third-party providers; `inference_url.rs`: loading inference-URL models; `discovery.rs`: per-backend attestation discovery and pin updates; `verifier.rs`: verified backend clients and channel binding; `refresh.rs`: periodic refresh and removal of stale providers
-- `crates/api/src/routes/completions/`: `mod.rs`: shared helpers (aliases, encryption headers, receipts, usage records); `chat.rs`, `text.rs`: `/v1/chat/completions`, `/v1/completions`; `chat_stream.rs`: rewriting stream chunks, stream usage and error frames; `chat_auto_redact.rs`: redacting requests and unredacting replies; `embeddings.rs`, `images.rs`, `audio.rs`, `rerank.rs`, `score.rs`: that modality's handlers; `privacy.rs` (with `privacy/signatures.rs` for receipts): classify and redact; `models.rs`: model listings; `billing.rs`: guards for provider-reported usage
-- `crates/inference_providers/src/attested/nearai/`: `mod.rs`: config, provider construction, the `InferenceProvider` impls and non-chat calls; `chat.rs`: chat dispatch, streaming and not; `send.rs`: sending over pinned backends, index fallback, TTFT probing; `connections.rs`: per-index verification and pre-warm; `fleet.rs`: per-provider routing state; `prefix_router.rs`: first-turn routing key; `headers_errors.rs`: request headers, payload preparation, upstream error mapping; `attestation.rs`: report collection per backend; `signatures.rs`: signature fetch; `ephemeral.rs`: requests pinned to an ephemeral model key
+In `inference_provider_pool/`, `routes/completions/` and `attested/nearai/` each file owns one concern, given by its name and `//!` header. Put a change in the file that owns it, not in `mod.rs`.
 
 ## Function length
 
-`clippy::too_many_lines` fails CI for functions over 160 lines (blank lines and comments not counted; threshold in `clippy.toml`); test code is exempt. Split a new long function. Do not add `#[expect(clippy::too_many_lines)]` to avoid it; remove an existing one once its function fits.
+`clippy::too_many_lines` fails CI for functions over 160 lines (blank lines and comments not counted; threshold in `clippy.toml`); test code is exempt through an `allow` at the top of its crate. Split a new long function. Do not add `#[expect(clippy::too_many_lines)]` to avoid it; remove an existing one once its function fits.
 
 ## File size
 

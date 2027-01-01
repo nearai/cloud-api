@@ -1,3 +1,5 @@
+//! Loading the models served by an inference URL.
+
 use super::discovery::{record_backend_key_divergence, DiscoveryOutcome};
 use super::verifier::PoolBackendVerifier;
 use super::*;

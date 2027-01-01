@@ -1,3 +1,5 @@
+//! Chat completions, streaming and not.
+
 use super::failover::BudgetOperation;
 use super::failover::{TTFT_EWMA_ALPHA_STABLE, TTFT_EWMA_ALPHA_WARMUP, TTFT_WARMUP_SAMPLES};
 use super::*;

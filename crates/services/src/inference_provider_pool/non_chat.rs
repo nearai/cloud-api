@@ -1,3 +1,5 @@
+//! Every request that is not a chat completion.
+
 use super::failover::BudgetOperation;
 use super::provider_attribution::served_provider_attribution;
 use super::*;

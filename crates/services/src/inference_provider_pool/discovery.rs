@@ -1,3 +1,5 @@
+//! Per-backend attestation discovery and pin updates.
+
 use super::verifier::{
     channel_binding_log_fields, record_channel_binding, ChannelBinding,
     CHANNEL_BINDING_PATH_DISCOVERY,

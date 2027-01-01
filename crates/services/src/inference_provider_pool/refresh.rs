@@ -1,3 +1,5 @@
+//! Periodic refresh and removal of stale providers.
+
 use super::*;
 
 impl InferenceProviderPool {

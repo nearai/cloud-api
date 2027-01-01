@@ -1,3 +1,5 @@
+//! Rewriting of stream chunks, stream usage and error frames.
+
 use super::*;
 use services::completions::public_provider_error_message;
 

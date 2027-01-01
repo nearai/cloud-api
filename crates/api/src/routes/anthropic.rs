@@ -1365,7 +1365,6 @@ async fn record_native_usage(
         return Ok(());
     }
 
-    let inference_id = context.usage_ticket.request_id();
     let request = RecordUsageServiceRequest {
         input_tokens,
         output_tokens,
@@ -1374,7 +1373,6 @@ async fn record_native_usage(
             tokens: usage.cache_write_tokens_for_billing(),
             cost_per_token: context.cache_write_cost_per_token,
         }),
-        inference_id: Some(inference_id),
         provider_request_id: usage.provider_request_id,
         stop_reason: Some(stop_reason),
         provider_attribution: context.provider_attribution,

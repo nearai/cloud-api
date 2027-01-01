@@ -318,10 +318,8 @@ pub async fn rerank(
                 Err(response) => return response,
             };
 
-            let inference_id = usage_ticket.request_id();
             let usage_request = services::usage::RecordUsageServiceRequest {
                 input_tokens: token_count,
-                inference_id: Some(inference_id),
                 stop_reason: Some(services::usage::StopReason::Completed),
                 ..services::usage::RecordUsageServiceRequest::base(
                     organization_id,

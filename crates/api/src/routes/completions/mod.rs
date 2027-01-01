@@ -405,15 +405,7 @@ pub(super) async fn record_usage_before_response(
     limit: Duration,
 ) -> Result<(), Response> {
     let organization_id = request.organization_id;
-    let Some(inference_id) = request.inference_id else {
-        tracing::error!(
-            operation = operation_label,
-            %organization_id,
-            "Usage write lacks an idempotent inference identifier"
-        );
-        return Err(usage_recording_error());
-    };
-
+    let inference_id = usage_ticket.request_id();
     let counted_ticket = usage_ticket.clone();
     // Decided and built once: both attempts send the same bytes.
     let planned = tokio::time::timeout(

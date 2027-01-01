@@ -11,9 +11,8 @@ Both headers are exposed to browsers through CORS.
   A client that needs its own correlation id keeps it on its side.
 - `Inference-Id` used to be the usage record's id on routes that record usage, and absent
   elsewhere. It is now the request id on every response, including errors, streams and
-  retired-route stubs, and overwrites any value a route or upstream set. It no longer
-  identifies the usage row: clients cannot look up cost by it until usage records carry the
-  request id. The usage record keeps its existing identity for now.
+  retired-route stubs, and overwrites any value a route or upstream set. Usage records are
+  keyed by it: a record's identity is the organization, this request id and the attempt.
 - The id is the one sent to providers (as `X-Request-Id`) and to the platform on every call
   made for the request, including work that outlives the handler, such as the signature
   write at the end of a stream. Calls made outside any request (for example the background

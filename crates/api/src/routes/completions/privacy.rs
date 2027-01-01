@@ -232,7 +232,6 @@ async fn settle_privacy_usage(
         inference_type: services::usage::ports::InferenceType::PrivacyClassify,
         ttft_ms: None,
         avg_itl_ms: None,
-        inference_id: Some(identity.inference_id),
         provider_request_id: identity.response_id.clone(),
         stop_reason: Some(services::usage::StopReason::Completed),
         image_count: None,

@@ -190,11 +190,6 @@ struct NativeBillingContext {
     model_name: String,
 }
 
-#[derive(Debug, PartialEq)]
-struct NativeBillingSeed {
-    cache_write_cost_per_token: i64,
-}
-
 #[derive(Default)]
 struct SseUsageParser {
     line_buffer: Vec<u8>,
@@ -613,8 +608,8 @@ async fn handle_request(
         .unwrap_or_else(IntoResponse::into_response);
     }
 
-    let billing_seed = match prepare_billing_seed(endpoint, model.input_cost_per_token) {
-        Ok(seed) => seed,
+    let cache_write_rate = match billed_cache_write_rate(endpoint, model.input_cost_per_token) {
+        Ok(rate) => rate,
         Err(error) => {
             tracing::error!(model = %model.model_name, "Invalid native Anthropic billing context");
             return error.into_response();
@@ -622,9 +617,9 @@ async fn handle_request(
     };
 
     // The admitted request's usage, taken before the provider is called. Token counting
-    // has no billing seed and is never metered.
-    let billing_seed = match billing_seed {
-        Some(seed) => {
+    // has no cache-write rate and is never metered.
+    let metered = match cache_write_rate {
+        Some(rate) => {
             let Some(usage_ticket) = services::usage_sink::require_ticket(api_key.organization_id)
             else {
                 return anthropic_error(
@@ -633,7 +628,7 @@ async fn handle_request(
                     "Usage was not admitted",
                 );
             };
-            Some((seed, usage_ticket))
+            Some((rate, usage_ticket))
         }
         None => None,
     };
@@ -669,18 +664,20 @@ async fn handle_request(
         }
     };
 
-    let billing = billing_seed.map(|(seed, usage_ticket)| NativeBillingContext {
-        organization_id: api_key.organization_id,
-        inference_type: if prepared.stream {
-            InferenceType::ChatCompletionStream
-        } else {
-            InferenceType::ChatCompletion
+    let billing = metered.map(
+        |(cache_write_cost_per_token, usage_ticket)| NativeBillingContext {
+            organization_id: api_key.organization_id,
+            inference_type: if prepared.stream {
+                InferenceType::ChatCompletionStream
+            } else {
+                InferenceType::ChatCompletion
+            },
+            provider_attribution: served.provider_attribution,
+            cache_write_cost_per_token,
+            usage_ticket,
+            model_name: model.model_name.clone(),
         },
-        provider_attribution: served.provider_attribution,
-        cache_write_cost_per_token: seed.cache_write_cost_per_token,
-        usage_ticket,
-        model_name: model.model_name.clone(),
-    });
+    );
 
     build_upstream_response(
         served.response,
@@ -693,26 +690,24 @@ async fn handle_request(
     .await
 }
 
-fn prepare_billing_seed(
+/// The cache-write price of a billed request, in nano-dollars per token; `None` for token
+/// counting, which is not billed.
+fn billed_cache_write_rate(
     endpoint: AnthropicRawEndpoint,
     input_cost_per_token: i64,
-) -> RouteResult<Option<NativeBillingSeed>> {
+) -> RouteResult<Option<i64>> {
     if endpoint == AnthropicRawEndpoint::CountTokens {
         return Ok(None);
     }
-
-    let cache_write_cost_per_token = five_minute_cache_write_rate(input_cost_per_token)
+    five_minute_cache_write_rate(input_cost_per_token)
+        .map(Some)
         .ok_or_else(|| {
             AnthropicRouteError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "api_error",
                 "The requested model has invalid cache pricing",
             )
-        })?;
-
-    Ok(Some(NativeBillingSeed {
-        cache_write_cost_per_token,
-    }))
+        })
 }
 
 /// How long a count made for admission may take.
@@ -1909,14 +1904,14 @@ redact-thinking-2026-02-12";
     #[test]
     fn count_tokens_never_requires_or_creates_billing_state() {
         assert_eq!(
-            prepare_billing_seed(AnthropicRawEndpoint::CountTokens, -1).unwrap(),
+            billed_cache_write_rate(AnthropicRawEndpoint::CountTokens, -1).unwrap(),
             None
         );
 
-        let seed = prepare_billing_seed(AnthropicRawEndpoint::Messages, 3_000)
-            .unwrap()
-            .unwrap();
-        assert_eq!(seed.cache_write_cost_per_token, 3_750);
+        assert_eq!(
+            billed_cache_write_rate(AnthropicRawEndpoint::Messages, 3_000).unwrap(),
+            Some(3_750)
+        );
     }
 
     #[test]

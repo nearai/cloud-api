@@ -48,10 +48,9 @@ OpenAI Responses API return their Chat Completions error on `/v1/messages`.
 
 Successful `POST /v1/messages` responses support `GET /v1/signature/{message_id}`.
 Use the JSON response's `id`, or `message_start.message.id` for SSE. The
-`Inference-Id` response header is the request id (`docs/request-id.md`); it is neither
-the signature lookup key nor the usage record's ID, which stays the UUIDv5 derived from
-that full message ID. No additional
-generation or signature ID is introduced.
+`Inference-Id` response header is the request id (`docs/request-id.md`); it keys
+the usage record and is not the signature lookup key. No additional generation or
+signature ID is introduced.
 
 Both `?signing_algo=ecdsa` and `?signing_algo=ed25519` are supported. The receipt
 has `signature_kind: gateway` and signs:

@@ -31,7 +31,7 @@ pub(crate) fn session_hint_from_headers(headers: &header::HeaderMap) -> Option<S
 pub(crate) fn convert_chat_request_to_service(
     request: &ChatCompletionRequest,
     user_id: Uuid,
-    api_key_id: String,
+    api_key_id: Uuid,
     organization_id: Uuid,
     workspace_id: Uuid,
     request_priority: i32,
@@ -237,7 +237,7 @@ pub async fn chat_completions(
     }
     debug!(
         "Chat completions request from api key: {:?}",
-        api_key.api_key_id
+        api_key.api_key_id.to_string()
     );
     debug!(
         "Request stream: {:?}, org: {}, workspace: {}",
@@ -303,7 +303,7 @@ pub(super) async fn chat_completions_inner(
     let mut service_request = convert_chat_request_to_service(
         &request,
         api_key.created_by_user_id.0,
-        api_key.api_key_id.clone(),
+        api_key.api_key_id,
         api_key.organization_id,
         api_key.workspace_id,
         api_key.request_priority,

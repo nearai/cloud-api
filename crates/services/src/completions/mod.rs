@@ -740,14 +740,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         let organization_id = request.organization_id;
         let workspace_id = request.workspace_id;
         let request_id = request.request_id;
-        let api_key_id = match uuid::Uuid::parse_str(&request.api_key_id) {
-            Ok(id) => id,
-            Err(e) => {
-                let err = ports::CompletionError::InvalidParams(format!("Invalid API key ID: {e}"));
-                self.record_error(&err, None);
-                return Err(err);
-            }
-        };
+        let api_key_id = request.api_key_id;
         let is_streaming = request.stream.unwrap_or(false);
 
         let chat_messages = Self::prepare_chat_messages(&request.messages);
@@ -1030,14 +1023,7 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             chat_params.raw_body = None;
         }
 
-        let api_key_id = match uuid::Uuid::parse_str(&request.api_key_id) {
-            Ok(id) => id,
-            Err(e) => {
-                let err = ports::CompletionError::InvalidParams(format!("Invalid API key ID: {e}"));
-                self.record_error(&err, Some(canonical_name));
-                return Err(err);
-            }
-        };
+        let api_key_id = request.api_key_id;
 
         // Update params with canonical name if it's different
         if canonical_name != &request.model {
@@ -1140,16 +1126,12 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
             }
         });
 
-        // Record usage with model UUID
+        // Record usage
         // Note: TTFT doesn't apply to non-streaming (you get all tokens at once)
-        let workspace_id = request.workspace_id;
-        let model_id = model.id;
         let input_tokens = response_with_bytes.response.usage.prompt_tokens;
         let output_tokens = response_with_bytes.response.usage.completion_tokens;
         let cache_read_tokens = response_with_bytes.response.usage.cached_tokens();
         let provider_request_id = response_with_bytes.response.id.clone();
-        // Taken at request start, before the provider was called.
-        let inference_id = usage_ticket.request_id();
 
         // For validated E2EE v4 responses, choices are encrypted inside
         // `encrypted_response`, so a completed envelope maps to `Stop`.
@@ -1192,17 +1174,11 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                 requested_service_tier,
                 provider_service_tier,
                 // ttft_ms / avg_itl_ms stay None: N/A for non-streaming
-                inference_id: Some(inference_id),
                 provider_request_id: Some(provider_request_id),
                 stop_reason: Some(stop_reason),
                 provider_attribution,
                 ..RecordUsageServiceRequest::base(
-                    crate::usage::BillingIdentity {
-                        organization_id,
-                        workspace_id,
-                        api_key_id,
-                        model_id,
-                    },
+                    organization_id,
                     crate::usage::ports::InferenceType::ChatCompletion,
                 )
             },

@@ -7,6 +7,8 @@ use crate::stack::{Stack, StackOptions, QWEN_INPUT_COST, QWEN_OUTPUT_COST};
 use inference_providers::CompletionError;
 use serde_json::{json, Value};
 use std::sync::Arc;
+use wiremock::matchers::{method, path, query_param};
+use wiremock::{Mock, ResponseTemplate};
 
 fn hello() -> Value {
     json!({"model": MODEL, "messages": [{"role": "user", "content": "Hello"}]})
@@ -204,6 +206,54 @@ async fn a_model_the_catalog_does_not_list_is_400_on_the_model_param_and_costs_n
         usage[0]["payload"]["admission"]["billed_attempts"],
         json!([])
     );
+
+    // The rerank and score routes answer a miss with 404 and a failed lookup with 500.
+    stack
+        .cp
+        .mount(
+            Mock::given(method("GET"))
+                .and(path("/v1/internal/catalog/model-lookup"))
+                .and(query_param("identifier", "lookup-fails"))
+                .respond_with(ResponseTemplate::new(500))
+                .with_priority(1),
+        )
+        .await;
+    let rows = [
+        (
+            "nobody/serves-this",
+            404,
+            "not_found_error",
+            "Model 'nobody/serves-this' not found",
+        ),
+        (
+            "lookup-fails",
+            500,
+            "server_error",
+            "Failed to resolve model",
+        ),
+    ];
+    for (model, status, kind, message) in rows {
+        for (route, body) in ranking_requests(model) {
+            let response = stack.post(&key, route, body).await;
+            assert_eq!(response.status_code(), status, "{route} {model}");
+            let error = &response.json::<Value>()["error"];
+            assert_eq!(error["type"], kind, "{route} {model}");
+            assert_eq!(error["message"], message, "{route} {model}");
+        }
+    }
+}
+
+fn ranking_requests(model: &str) -> [(&'static str, Value); 2] {
+    [
+        (
+            "/v1/rerank",
+            json!({"model": model, "query": "q", "documents": ["a"]}),
+        ),
+        (
+            "/v1/score",
+            json!({"model": model, "text_1": "a", "text_2": "b"}),
+        ),
+    ]
 }
 
 #[tokio::test]
@@ -627,6 +677,59 @@ async fn a_malformed_body_is_400_after_admission_and_before_the_provider() {
     let response = stack.chat(&key, json!({"model": MODEL})).await;
     assert_eq!(response.status_code(), 400, "{}", response.text());
     assert_eq!(stack.provider.chat_completion_call_count(), 0);
+
+    // Rerank and score check the encryption headers, then the body the version calls for.
+    let pub_key = "ab".repeat(32);
+    let v4 = [
+        ("x-signing-algo", "ed25519"),
+        ("x-client-pub-key", pub_key.as_str()),
+        ("x-model-pub-key", pub_key.as_str()),
+        ("x-encryption-version", "4"),
+    ];
+    let mut v4_auto_redact = v4.to_vec();
+    v4_auto_redact.push(("x-auto-redact", "true"));
+    let rows = [
+        (
+            vec![("x-encryption-version", "9")],
+            "invalid_parameter",
+            "Invalid X-Encryption-Version",
+        ),
+        (
+            v4_auto_redact,
+            "unsupported_parameter",
+            "Auto-redact is not supported with E2EE v4",
+        ),
+        (
+            v4.to_vec(),
+            "invalid_request_error",
+            "E2EE v4 does not allow outer request field",
+        ),
+        (vec![], "invalid_request_error", "is required"),
+    ];
+    for (headers, kind, message) in rows {
+        let bodies = [
+            (
+                "/v1/rerank",
+                json!({"model": MODEL, "query": "", "documents": ["a"]}),
+            ),
+            (
+                "/v1/score",
+                json!({"model": MODEL, "text_1": "", "text_2": "b"}),
+            ),
+        ];
+        for (route, body) in bodies {
+            let mut request = stack.post(&key, route, body);
+            for (name, value) in &headers {
+                request = request.add_header(*name, *value);
+            }
+            let response = request.await;
+            assert_eq!(response.status_code(), 400, "{route} {message}");
+            let error = &response.json::<Value>()["error"];
+            assert_eq!(error["type"], kind, "{route}");
+            let got = error["message"].as_str().unwrap();
+            assert!(got.contains(message), "{route}: {got}");
+        }
+    }
 }
 
 #[tokio::test]

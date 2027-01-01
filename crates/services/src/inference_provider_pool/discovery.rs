@@ -1,4 +1,8 @@
 use super::*;
+use crate::attestation::BackendAttestationVerifier;
+use inference_providers::nearai;
+use inference_providers::rotation;
+use inference_providers::spki_verifier::{canonical_spki_fingerprint, peer_spki_fingerprint};
 
 pub(super) fn record_backend_key_divergence(
     metrics: Option<&dyn crate::metrics::MetricsServiceTrait>,

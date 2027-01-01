@@ -1,4 +1,21 @@
+use super::discovery::{
+    apply_pin_update, collect_probe_results, probe_plan, record_backend_key_divergence,
+    tee_identity, BackendProbe, ChannelBinding, DiscoveryOutcome, PinUpdate, PoolBackendVerifier,
+    ALGOS, PINNED_PROBE_TIMEOUT, PROBE_CONCURRENCY,
+};
+use super::failover::BudgetOperation;
+use super::failover::TTFT_WARMUP_SAMPLES;
+use super::provider_attribution::ServedProviderResult;
 use super::*;
+use crate::common::encryption_headers;
+use inference_providers::nearai;
+use inference_providers::{
+    models::CompletionError, AudioTranscriptionError, AudioTranscriptionParams,
+    AudioTranscriptionResponse, ImageEditError, ImageEditParams, ImageEditResponseWithBytes,
+    ImageGenerationError, ImageGenerationParams, ImageGenerationResponseWithBytes, RerankError,
+    RerankParams, RerankResponse,
+};
+use inference_providers::{ChatCompletionParams, StreamingResult};
 
 fn provider_model(
     model_id: &str,

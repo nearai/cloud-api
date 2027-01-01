@@ -488,10 +488,6 @@ impl Billing {
             profiled_cache_write_tokens: tokens.cache_write_tokens(),
             requested_service_tier: Some(TextServiceTier::Default),
             provider_service_tier: usage.tier.clone(),
-            // Fresh per request, so the default conflict handling (a
-            // repeated insert returns the stored row) keeps repository
-            // retries exact.
-            inference_id: Some(self.inference_id),
             provider_request_id: usage.id.clone(),
             stop_reason: Some(reason),
             provider_attribution: self.attribution,

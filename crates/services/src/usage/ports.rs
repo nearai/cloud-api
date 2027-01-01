@@ -340,8 +340,6 @@ pub struct RecordUsageServiceRequest {
     pub ttft_ms: Option<i32>,
     /// Average inter-token latency in milliseconds
     pub avg_itl_ms: Option<f64>,
-    /// The id the usage is recorded under: the request's id
-    pub inference_id: Option<Uuid>,
     /// Raw request ID from the inference provider (e.g., vLLM chat_id)
     pub provider_request_id: Option<String>,
     /// Why the inference stream ended
@@ -381,7 +379,6 @@ impl RecordUsageServiceRequest {
             inference_type,
             ttft_ms: None,
             avg_itl_ms: None,
-            inference_id: None,
             provider_request_id: None,
             stop_reason: None,
             image_count: None,

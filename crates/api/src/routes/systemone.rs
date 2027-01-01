@@ -139,12 +139,10 @@ pub async fn systemone(
     let finalize = services::detached::spawn_tracked(without_tracing_context(
         services::caller_credential::with_carried(caller_credential, request_id, async move {
             let decision_id = &served.decision_id;
-            let inference_id = usage_ticket.request_id();
             let usage = &served.response.response.usage;
             let usage_request = RecordUsageServiceRequest {
                 input_tokens: usage.input_tokens,
                 output_tokens: usage.output_tokens,
-                inference_id: Some(inference_id),
                 provider_request_id: Some(decision_id.clone()),
                 stop_reason: Some(StopReason::Completed),
                 provider_attribution: served.provider_attribution,

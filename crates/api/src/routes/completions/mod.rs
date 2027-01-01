@@ -405,15 +405,7 @@ pub(super) async fn record_usage_before_response(
     limit: Duration,
 ) -> Result<(), Response> {
     let organization_id = request.organization_id;
-    let Some(inference_id) = request.inference_id else {
-        tracing::error!(
-            operation = operation_label,
-            %organization_id,
-            "Usage write lacks an idempotent inference identifier"
-        );
-        return Err(usage_recording_error());
-    };
-
+    let inference_id = usage_ticket.request_id();
     let deadline = tokio::time::Instant::now() + limit;
     let counted_ticket = usage_ticket.clone();
     // Decided and built once: both attempts send the same bytes.
@@ -508,6 +500,177 @@ fn usage_recording_error() -> Response {
             "Failed to record usage".to_string(),
             "server_error".to_string(),
         )),
+    )
+        .into_response()
+}
+
+/// The model `name` stands for, as the caller's organization may use it, or the 404 or 500
+/// that ends the request. Aliases are not resolved. `operation` names the endpoint in the
+/// log line of the 500.
+#[allow(
+    clippy::result_large_err,
+    reason = "Shared route helper returns a complete HTTP error response"
+)]
+async fn find_model(
+    app_state: &AppState,
+    organization_id: Uuid,
+    name: &str,
+    operation: &'static str,
+) -> Result<services::models::ModelWithPricing, Response> {
+    match app_state
+        .models_service
+        .get_model_by_name(name, ModelCaller::Organization(organization_id))
+        .await
+    {
+        Ok(model) => Ok(model),
+        Err(services::models::ModelsError::NotFound(_)) => Err((
+            StatusCode::NOT_FOUND,
+            ResponseJson(ErrorResponse::new(
+                format!("Model '{name}' not found"),
+                "not_found_error".to_string(),
+            )),
+        )
+            .into_response()),
+        Err(_) => {
+            tracing::error!("Failed to resolve model for {operation}");
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ResponseJson(ErrorResponse::new(
+                    "Failed to resolve model".to_string(),
+                    "server_error".to_string(),
+                )),
+            )
+                .into_response())
+        }
+    }
+}
+
+/// The encryption headers of a route that takes an E2EE v4 envelope in place of its plain
+/// body. For v4 the outer envelope is checked here; a plain body is the caller's to validate.
+#[allow(
+    clippy::result_large_err,
+    reason = "Shared route helper returns a complete HTTP error response"
+)]
+fn check_encryption_envelope(
+    app_state: &AppState,
+    headers: &header::HeaderMap,
+    body: &[u8],
+) -> Result<crate::routes::common::EncryptionHeaders, Response> {
+    let encryption_headers = crate::routes::common::validate_non_chat_v4_encryption_headers(
+        headers,
+        app_state.config.min_e2ee_version,
+        Some(app_state.metrics_service.as_ref()),
+    )
+    .map_err(IntoResponse::into_response)?;
+
+    if encryption_headers.is_e2ee_v4() {
+        crate::routes::common::reject_auto_redact_for_v4(headers)
+            .map_err(IntoResponse::into_response)?;
+        crate::routes::common::validate_e2ee_v4_outer_envelope(body, false)
+            .map_err(IntoResponse::into_response)?;
+    }
+    Ok(encryption_headers)
+}
+
+/// The two routes that rank text, named as their logs and error messages name them.
+#[derive(Clone, Copy)]
+enum RankingRoute {
+    Rerank,
+    Score,
+}
+
+/// The response to a failed rerank or score call, logged under the route's name.
+fn ranking_error_response(
+    route: RankingRoute,
+    error: services::completions::ports::CompletionError,
+    model: &str,
+    encryption_headers: &crate::routes::common::EncryptionHeaders,
+) -> Response {
+    use services::completions::ports::CompletionError;
+    let (title, name, activity) = match route {
+        RankingRoute::Rerank => ("Rerank", "rerank", "Reranking"),
+        RankingRoute::Score => ("Score", "score", "Scoring"),
+    };
+
+    if let CompletionError::E2eeReplay(msg) = error {
+        tracing::warn!(model = %model, "{title} E2EE replay rejected");
+        return (
+            StatusCode::BAD_REQUEST,
+            ResponseJson(ErrorResponse::with_code(
+                msg,
+                "invalid_request_error".to_string(),
+                "e2ee_replay".to_string(),
+            )),
+        )
+            .into_response();
+    }
+    let (status_code, error_type, message) = match error {
+        CompletionError::RateLimitExceeded(msg) => {
+            tracing::warn!("Provider rate limited {name}");
+            (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", msg)
+        }
+        CompletionError::ProviderError {
+            status_code,
+            message,
+        } => {
+            if let Some(response) =
+                chat::ephemeral_recovery_response(status_code, &message, encryption_headers)
+            {
+                return response;
+            }
+
+            let classified = embeddings::classify_rerank_or_score_provider_error(
+                encryption_headers.is_e2ee_v4(),
+                status_code,
+                message.clone(),
+                match route {
+                    RankingRoute::Rerank => "Reranking failed. Please try again later.",
+                    RankingRoute::Score => "Scoring failed. Please try again later.",
+                },
+            );
+            if classified.0.is_client_error() {
+                tracing::warn!(
+                    model = %model,
+                    upstream_status = status_code,
+                    error_message_len = message.len(),
+                    "{title} rejected by upstream with client error"
+                );
+            } else {
+                tracing::error!(
+                    model = %model,
+                    upstream_status = status_code,
+                    error_message_len = message.len(),
+                    "{title} provider error"
+                );
+            }
+            classified
+        }
+        CompletionError::InvalidModel(msg) => {
+            tracing::warn!("{title} model not found");
+            (StatusCode::NOT_FOUND, "not_found_error", msg)
+        }
+        CompletionError::ServiceOverloaded(_) => {
+            tracing::warn!("{title} service overloaded");
+            (
+                crate::routes::common::status_overloaded(),
+                "service_overloaded",
+                "All inference backends are overloaded. Please retry with exponential backoff."
+                    .to_string(),
+            )
+        }
+        _ => {
+            tracing::error!("Unexpected {name} error");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                format!("{activity} failed"),
+            )
+        }
+    };
+
+    (
+        status_code,
+        ResponseJson(ErrorResponse::new(message, error_type.to_string())),
     )
         .into_response()
 }

@@ -232,7 +232,6 @@ async fn settle_privacy_usage(
         inference_type: services::usage::ports::InferenceType::PrivacyClassify,
         ttft_ms: None,
         avg_itl_ms: None,
-        inference_id: Some(identity.inference_id),
         provider_request_id: identity.response_id.clone(),
         stop_reason: Some(services::usage::StopReason::Completed),
         image_count: None,
@@ -339,36 +338,15 @@ pub async fn privacy_classify(
         model_name, api_key.organization_id, api_key.workspace_id
     );
 
-    match app_state
-        .models_service
-        .get_model_by_name(
-            &model_name,
-            ModelCaller::Organization(api_key.organization_id),
-        )
-        .await
+    if let Err(response) = find_model(
+        &app_state,
+        api_key.organization_id,
+        &model_name,
+        "privacy classify",
+    )
+    .await
     {
-        Ok(_) => {}
-        Err(services::models::ModelsError::NotFound(_)) => {
-            return (
-                StatusCode::NOT_FOUND,
-                ResponseJson(ErrorResponse::new(
-                    format!("Model '{}' not found", model_name),
-                    "not_found_error".to_string(),
-                )),
-            )
-                .into_response();
-        }
-        Err(_) => {
-            tracing::error!("Failed to resolve model for privacy classify");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                ResponseJson(ErrorResponse::new(
-                    "Failed to resolve model".to_string(),
-                    "server_error".to_string(),
-                )),
-            )
-                .into_response();
-        }
+        return response;
     }
     let organization_id = api_key.organization_id;
 
@@ -606,36 +584,15 @@ pub async fn privacy_redact(
         texts.len()
     );
 
-    match app_state
-        .models_service
-        .get_model_by_name(
-            &model_name,
-            ModelCaller::Organization(api_key.organization_id),
-        )
-        .await
+    if let Err(response) = find_model(
+        &app_state,
+        api_key.organization_id,
+        &model_name,
+        "privacy redact",
+    )
+    .await
     {
-        Ok(_) => {}
-        Err(services::models::ModelsError::NotFound(_)) => {
-            return (
-                StatusCode::NOT_FOUND,
-                ResponseJson(ErrorResponse::new(
-                    format!("Model '{}' not found", model_name),
-                    "not_found_error".to_string(),
-                )),
-            )
-                .into_response();
-        }
-        Err(_) => {
-            tracing::error!("Failed to resolve model for privacy redact");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                ResponseJson(ErrorResponse::new(
-                    "Failed to resolve model".to_string(),
-                    "server_error".to_string(),
-                )),
-            )
-                .into_response();
-        }
+        return response;
     }
     let organization_id = api_key.organization_id;
 

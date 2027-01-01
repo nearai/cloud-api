@@ -1132,8 +1132,6 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
         let output_tokens = response_with_bytes.response.usage.completion_tokens;
         let cache_read_tokens = response_with_bytes.response.usage.cached_tokens();
         let provider_request_id = response_with_bytes.response.id.clone();
-        // Taken at request start, before the provider was called.
-        let inference_id = usage_ticket.request_id();
 
         // For validated E2EE v4 responses, choices are encrypted inside
         // `encrypted_response`, so a completed envelope maps to `Stop`.
@@ -1176,7 +1174,6 @@ impl ports::CompletionServiceTrait for CompletionServiceImpl {
                 requested_service_tier,
                 provider_service_tier,
                 // ttft_ms / avg_itl_ms stay None: N/A for non-streaming
-                inference_id: Some(inference_id),
                 provider_request_id: Some(provider_request_id),
                 stop_reason: Some(stop_reason),
                 provider_attribution,

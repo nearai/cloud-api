@@ -321,9 +321,6 @@ pub struct CacheWriteBilling {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordUsageServiceRequest {
     pub organization_id: Uuid,
-    pub workspace_id: Uuid,
-    pub api_key_id: Uuid,
-    pub model_id: Uuid,
     pub input_tokens: i32,
     pub output_tokens: i32,
     /// Number of prompt tokens that were cache hits (subset of input_tokens)
@@ -343,8 +340,6 @@ pub struct RecordUsageServiceRequest {
     pub ttft_ms: Option<i32>,
     /// Average inter-token latency in milliseconds
     pub avg_itl_ms: Option<f64>,
-    /// The id the usage is recorded under: the request's id
-    pub inference_id: Option<Uuid>,
     /// Raw request ID from the inference provider (e.g., vLLM chat_id)
     pub provider_request_id: Option<String>,
     /// Why the inference stream ended
@@ -357,18 +352,8 @@ pub struct RecordUsageServiceRequest {
     pub discount: Option<UsageDiscount>,
 }
 
-/// Who a usage row bills and for which catalog model. Named fields keep the
-/// four same-typed ids from being transposed at a call site.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BillingIdentity {
-    pub organization_id: Uuid,
-    pub workspace_id: Uuid,
-    pub api_key_id: Uuid,
-    pub model_id: Uuid,
-}
-
 impl RecordUsageServiceRequest {
-    /// A request carrying only who is billed and the kind of inference, with
+    /// A request carrying only the organization billed and the kind of inference, with
     /// every measurement zero or absent. Callers fill in what they measured
     /// with struct-update syntax:
     ///
@@ -376,23 +361,14 @@ impl RecordUsageServiceRequest {
     /// RecordUsageServiceRequest {
     ///     input_tokens,
     ///     stop_reason: Some(StopReason::Completed),
-    ///     ..RecordUsageServiceRequest::base(identity, InferenceType::Embedding)
+    ///     ..RecordUsageServiceRequest::base(organization_id, InferenceType::Embedding)
     /// }
     /// ```
     ///
     /// A new billing field gets its neutral value here, once.
-    pub fn base(identity: BillingIdentity, inference_type: InferenceType) -> Self {
-        let BillingIdentity {
-            organization_id,
-            workspace_id,
-            api_key_id,
-            model_id,
-        } = identity;
+    pub fn base(organization_id: Uuid, inference_type: InferenceType) -> Self {
         Self {
             organization_id,
-            workspace_id,
-            api_key_id,
-            model_id,
             input_tokens: 0,
             output_tokens: 0,
             cache_read_tokens: 0,
@@ -403,7 +379,6 @@ impl RecordUsageServiceRequest {
             inference_type,
             ttft_ms: None,
             avg_itl_ms: None,
-            inference_id: None,
             provider_request_id: None,
             stop_reason: None,
             image_count: None,

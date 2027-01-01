@@ -43,8 +43,7 @@ later, and an unsuccessful billing retry is logged for investigation.
 
 Legacy responses with a missing, malformed, empty, control-character-containing,
 or longer-than-255-byte ID keep their classification/redaction behavior. They
-receive no receipt or invented response ID; billing retains a random UUID
-and no `provider_request_id`.
+receive no receipt or invented response ID; usage is recorded under the request id as usual.
 
 These signatures authenticate bytes observed and emitted by the gateway. The
 Privacy transport currently has no per-response signing contract with the model

@@ -9,8 +9,8 @@ use uuid::Uuid;
 use super::installed;
 use super::record::{self, ExternalReport};
 use crate::usage::{
-    BillingIdentity, InferenceType, RecordUsageApiRequest, RecordUsageServiceRequest,
-    UsageDiscount, EXTERNAL_USAGE_ID_NAMESPACE,
+    InferenceType, RecordUsageApiRequest, RecordUsageServiceRequest, UsageDiscount,
+    EXTERNAL_USAGE_ID_NAMESPACE,
 };
 
 /// Why a report was not published.
@@ -21,6 +21,14 @@ pub enum ReportError {
     Invalid(&'static str),
     /// The report is well formed but was not published: the sender should retry.
     Unavailable,
+}
+
+/// Who a report bills. Named fields keep the three same-typed ids from being transposed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReportIdentity {
+    pub organization_id: Uuid,
+    pub workspace_id: Uuid,
+    pub api_key_id: Uuid,
 }
 
 /// `provider_discount_bp` of a `discount_to_user` fraction, by the rules the usage service has
@@ -82,17 +90,7 @@ fn measured(
     ),
     ReportError,
 > {
-    let base = |inference_type| {
-        RecordUsageServiceRequest::base(
-            BillingIdentity {
-                organization_id: Uuid::nil(),
-                workspace_id: Uuid::nil(),
-                api_key_id: Uuid::nil(),
-                model_id: Uuid::nil(),
-            },
-            inference_type,
-        )
-    };
+    let base = |inference_type| RecordUsageServiceRequest::base(Uuid::nil(), inference_type);
     let input_only = |model, id, input_tokens, kind| -> Result<_, ReportError> {
         require_id(id)?;
         let input_tokens = require_positive(input_tokens, "input_tokens must be positive")?;
@@ -249,7 +247,7 @@ fn measured(
 /// spill queue) accepted the record. The publish runs to the end of its own budget on a
 /// tracked task, whatever the caller does meanwhile.
 pub async fn publish_report(
-    identity: BillingIdentity,
+    identity: ReportIdentity,
     discount_to_user: Option<f64>,
     max_discount: f64,
     usage: &RecordUsageApiRequest,

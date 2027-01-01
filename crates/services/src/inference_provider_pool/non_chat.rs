@@ -1,5 +1,6 @@
 //! Every request that is not a chat completion.
 
+use super::chat::reinsert_pubkey_pin;
 use super::failover::BudgetOperation;
 use super::provider_attribution::served_provider_attribution;
 use super::*;
@@ -126,12 +127,7 @@ impl InferenceProviderPool {
         );
 
         let mut cloned_params = params.clone();
-        if let Some(pin) = model_pub_key_str.as_deref() {
-            cloned_params.extra.insert(
-                encryption_headers::MODEL_PUB_KEY.to_string(),
-                serde_json::Value::String(pin.to_string()),
-            );
-        }
+        reinsert_pubkey_pin(&mut cloned_params.extra, model_pub_key_str.as_deref());
 
         let served = self
             .retry_with_fallback_inner(

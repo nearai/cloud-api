@@ -120,7 +120,11 @@ async fn each_denial_is_one_admit_call_mapped_to_todays_refusal_and_never_dispat
 /// next attempt is used.
 #[tokio::test]
 async fn a_fault_is_retried_with_the_same_request_and_the_next_allow_is_used() {
-    let stack = Stack::start().await;
+    let stack = Stack::start_with(StackOptions {
+        default_admit_limits: true,
+        ..Default::default()
+    })
+    .await;
     let faults = [
         AdmitAnswer::ServerError(500),
         AdmitAnswer::Deny(ErrorCode::AdmissionUnavailable),
@@ -151,7 +155,11 @@ async fn a_fault_is_retried_with_the_same_request_and_the_next_allow_is_used() {
 /// number of attempts (bootstrap: 3 attempts, 300 ms together).
 #[tokio::test]
 async fn when_every_attempt_faults_the_caller_gets_503_within_the_budget() {
-    let stack = Stack::start().await;
+    let stack = Stack::start_with(StackOptions {
+        default_admit_limits: true,
+        ..Default::default()
+    })
+    .await;
     let api_key = key("alwaysdown");
     stack
         .cp
@@ -191,7 +199,11 @@ fn lost_answer_results(stack: &Stack) -> Vec<String> {
 /// answered with the grant) ends the request with a `not_billed` final, which frees the hold.
 #[tokio::test]
 async fn an_admit_whose_answer_is_lost_is_repeated_once_and_its_hold_released() {
-    let stack = Stack::start().await;
+    let stack = Stack::start_with(StackOptions {
+        default_admit_limits: true,
+        ..Default::default()
+    })
+    .await;
     let api_key = key("lostanswer");
     let grant = GrantFixture::tenant();
     let slow = || AdmitAnswer::Timeout(Duration::from_secs(2));
@@ -228,7 +240,11 @@ async fn an_admit_whose_answer_is_lost_is_repeated_once_and_its_hold_released() 
 /// has been refused within the budget.
 #[tokio::test]
 async fn a_slow_answer_to_the_repeat_call_still_releases_the_hold() {
-    let stack = Stack::start().await;
+    let stack = Stack::start_with(StackOptions {
+        default_admit_limits: true,
+        ..Default::default()
+    })
+    .await;
     let api_key = key("slowrepeat");
     let grant = GrantFixture::tenant();
     let slow = || AdmitAnswer::Timeout(Duration::from_secs(2));
@@ -278,7 +294,11 @@ fn record_invalid_count(stack: &Stack) -> usize {
 /// `unreleasable` (the platform's age-based release is the backstop).
 #[tokio::test]
 async fn a_repeat_answered_with_an_empty_route_is_counted_unreleasable_and_publishes_nothing() {
-    let stack = Stack::start().await;
+    let stack = Stack::start_with(StackOptions {
+        default_admit_limits: true,
+        ..Default::default()
+    })
+    .await;
     let api_key = key("lostunusable");
     let grant = GrantFixture::tenant();
     let slow = || AdmitAnswer::Timeout(Duration::from_secs(2));

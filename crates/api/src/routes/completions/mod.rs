@@ -77,14 +77,6 @@ pub use privacy::*;
 pub use rerank::*;
 pub use score::*;
 
-// Upper bound on leading SSE control events (keepalive comments, blank
-// lines) consumed while peeking for the first parsed chunk. Real upstreams
-// emit zero before the first data chunk; the cap stops a misbehaving or
-// malicious upstream from stalling response start or growing the stash
-// unbounded. Past the cap we proceed without the peeked chat id and let
-// the remaining stream (including the buffered control events) flow through.
-const MAX_LEADING_CONTROL_EVENTS: usize = 32;
-
 // A deferred upstream terminal contains only `data: [DONE]` and, when the
 // lossless parser emits it separately, its blank SSE separator.
 const MAX_HELD_PROVIDER_TERMINAL_BYTES: usize = MAX_PROVIDER_DONE_EVENT_BYTES;

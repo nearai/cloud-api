@@ -592,49 +592,23 @@ pub(super) async fn chat_completions_inner(
             .await
         {
             Ok(stream) => {
-                // Make stream peekable to extract chat_id for Inference-Id header
-                let mut peekable_stream = Box::pin(stream.peekable());
-
-                // Peek for the Inference-Id header. Control events (e.g. an
-                // upstream keepalive comment) may precede the first data
-                // chunk; consume and stash them so they are still forwarded
-                // to the client in order (they're part of the signed byte
-                // stream — issue #701). Bounded by MAX_LEADING_CONTROL_EVENTS
-                // so a misbehaving upstream that only emits keepalives can't
-                // stall response start or grow this buffer unbounded — past
-                // the cap we proceed without an Inference-Id and let the rest
-                // flow through the byte stream below.
-                let mut leading_control: Vec<
-                    Result<inference_providers::SSEEvent, inference_providers::CompletionError>,
-                > = Vec::new();
-                // Raw chat_id string captured alongside the hashed UUID so we can
-                // look up the serving-provider tier from the pool's chat_id mapping.
-                let mut stream_chat_id: Option<String> = None;
-                let first_chunk = loop {
-                    let is_control = match peekable_stream.as_mut().peek().await {
-                        Some(Ok(event)) => {
-                            if let Some(chunk) = &event.chunk {
-                                // Capture the raw chat_id for the tier lookup below.
-                                stream_chat_id = Some(match chunk {
-                                    inference_providers::StreamChunk::Chat(c) => c.id.clone(),
-                                    inference_providers::StreamChunk::Text(c) => c.id.clone(),
-                                })
-                                .filter(|id| !id.trim().is_empty());
-                                break Some(());
-                            }
-                            true
-                        }
-                        _ => break None,
-                    };
-                    if is_control {
-                        if leading_control.len() >= MAX_LEADING_CONTROL_EVENTS {
-                            break None;
-                        }
-                        if let Some(ev) = peekable_stream.next().await {
-                            leading_control.push(ev);
-                        }
-                    }
-                };
+                // Peek for the Inference-Id header. Leading control events are still
+                // forwarded to the client in order. Past their cap we proceed without an
+                // Inference-Id.
+                //
+                // The raw chat_id is captured alongside the hashed UUID so we can look up
+                // the serving-provider tier from the pool's chat_id mapping.
+                let (first_chunk, event_stream) =
+                    inference_providers::peek_first_payload(stream, |next| {
+                        let chunk = next?.as_ref().ok()?.chunk.as_ref()?;
+                        Some(
+                            Some(chunk.id())
+                                .filter(|id| !id.trim().is_empty())
+                                .map(str::to_string),
+                        )
+                    })
+                    .await;
+                let stream_chat_id: Option<String> = first_chunk.clone().flatten();
 
                 let inference_id = request_usage_id;
 
@@ -736,10 +710,7 @@ pub(super) async fn chat_completions_inner(
                 let attestation_service_for_chain = app_state.attestation_service.clone();
                 let signature_owner = api_key.signature_owner();
 
-                // Re-attach any stashed leading control events, then convert
-                // to a raw bytes stream.
-                let event_stream = futures::stream::iter(leading_control).chain(peekable_stream);
-
+                // Convert to a raw bytes stream.
                 let byte_stream = event_stream
                     .filter_map(move |result| {
                         let error_count_inner = error_count_clone.clone();

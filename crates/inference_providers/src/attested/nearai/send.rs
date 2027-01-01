@@ -7,8 +7,8 @@ use super::headers_errors::{
     is_reqwest_pre_execution_connect_error, ChatRequestBody, NonChatEndpoint, PreparedChatPayload,
 };
 use crate::{
-    sse_parser::new_sse_parser, ChatCompletionResponse, ChatCompletionResponseWithBytes,
-    CompletionError, SSEEvent, StreamingResult, StreamingResultExt,
+    peek_first_payload, sse_parser::new_sse_parser, ChatCompletionResponse,
+    ChatCompletionResponseWithBytes, CompletionError, SSEEvent, StreamingResult,
 };
 use reqwest::Client;
 use std::sync::Arc;
@@ -626,35 +626,15 @@ impl Fleet {
         stream: StreamingResult,
         is_e2ee_v4: bool,
     ) -> (Option<u16>, StreamingResult) {
-        const MAX_LEADING_CONTROL_EVENTS: usize = 32;
-        let mut peekable = StreamingResultExt::peekable(stream);
-        let mut leading_control: Vec<Result<SSEEvent, CompletionError>> = Vec::new();
-        while leading_control.len() < MAX_LEADING_CONTROL_EVENTS
-            && matches!(peekable.peek().await, Some(Ok(event)) if event.chunk.is_none())
-        {
-            if let Some(ev) = tokio_stream::StreamExt::next(&mut peekable).await {
-                leading_control.push(ev);
-            }
-        }
-
-        let err_status = match peekable.peek().await {
+        peek_first_payload(stream, |next| match next {
             Some(Err(CompletionError::HttpError { status_code, .. }))
                 if Fleet::is_rotation_retryable_status_for(*status_code, is_e2ee_v4) =>
             {
                 Some(*status_code)
             }
             _ => None,
-        };
-
-        let stream: StreamingResult = if leading_control.is_empty() {
-            Box::pin(peekable)
-        } else {
-            Box::pin(futures_util::StreamExt::chain(
-                futures_util::stream::iter(leading_control),
-                peekable,
-            ))
-        };
-        (err_status, stream)
+        })
+        .await
     }
 
     #[cfg(test)]

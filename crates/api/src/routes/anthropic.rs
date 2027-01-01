@@ -25,7 +25,7 @@ use crate::routes::api::AppState;
 use crate::routes::common::{
     no_aliasing_requested, HEADER_MODEL_ALIAS_RESOLVED, HEADER_NO_ALIASING,
 };
-use crate::routes::completions::HEADER_INFERENCE_ID;
+use crate::routes::completions::{record_usage_before_response, HEADER_INFERENCE_ID};
 use axum::body::{Body, Bytes};
 use axum::extract::{Extension, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -188,6 +188,8 @@ struct NativeBillingContext {
     usage_ticket: services::usage_sink::UsageTicket,
     /// Canonical name of the model that served the request.
     model_name: String,
+    /// How long a non-streamed response waits for its usage record.
+    recording_limit: Duration,
 }
 
 #[derive(Default)]
@@ -676,6 +678,7 @@ async fn handle_request(
             cache_write_cost_per_token,
             usage_ticket,
             model_name: model.model_name.clone(),
+            recording_limit: app_state.usage_recording_limit,
         },
     );
 
@@ -1235,17 +1238,28 @@ async fn build_upstream_response(
         let finalized = tokio::spawn(services::detached::track(async move {
             let mut receipt = signing.zip(message_id);
             if let Some(billing) = billing {
-                record_native_usage(billing, usage, reason).await?;
+                if let Some(request) = native_usage_request(&billing, usage, reason) {
+                    // Its error body is not the Anthropic shape; the route answers its own.
+                    record_usage_before_response(
+                        request,
+                        "native Anthropic messages",
+                        billing.usage_ticket,
+                        &billing.model_name,
+                        billing.recording_limit,
+                    )
+                    .await
+                    .map_err(drop)?;
+                }
             }
             if let Some((signing, id)) = receipt.take() {
                 signing.store(id, response_hash).await;
             }
-            Ok::<_, services::usage::UsageError>(())
+            Ok::<_, ()>(())
         }))
         .await;
         let failed = match finalized {
             Ok(Ok(())) => false,
-            Ok(Err(_)) => {
+            Ok(Err(())) => {
                 tracing::error!(
                     error_kind = "usage_write_failed",
                     "Failed to record native Anthropic usage"
@@ -1353,19 +1367,32 @@ fn required_non_negative_token_count(
         .ok_or("usage token counts must be non-negative integers")
 }
 
+/// Records a stream's usage, after its response.
 async fn record_native_usage(
     context: NativeBillingContext,
     usage: NativeUsage,
     stop_reason: StopReason,
 ) -> Result<(), services::usage::UsageError> {
+    let Some(request) = native_usage_request(&context, usage, stop_reason) else {
+        return Ok(());
+    };
+    services::usage_sink::record(request, context.usage_ticket, &context.model_name).await
+}
+
+/// The record of a native response's usage; `None` when it carries nothing billable.
+fn native_usage_request(
+    context: &NativeBillingContext,
+    usage: NativeUsage,
+    stop_reason: StopReason,
+) -> Option<RecordUsageServiceRequest> {
     let input_tokens = usage.input_tokens_for_billing();
     let output_tokens = usage.output_tokens_for_billing();
     if input_tokens == 0 && output_tokens == 0 {
         tracing::warn!("Native Anthropic response carried no billable usage");
-        return Ok(());
+        return None;
     }
 
-    let request = RecordUsageServiceRequest {
+    Some(RecordUsageServiceRequest {
         input_tokens,
         output_tokens,
         cache_read_tokens: usage.cache_read_tokens_for_billing(),
@@ -1377,9 +1404,7 @@ async fn record_native_usage(
         stop_reason: Some(stop_reason),
         provider_attribution: context.provider_attribution,
         ..RecordUsageServiceRequest::base(context.organization_id, context.inference_type)
-    };
-
-    services::usage_sink::record(request, context.usage_ticket, &context.model_name).await
+    })
 }
 
 fn response_from_bytes(
@@ -2219,6 +2244,7 @@ redact-thinking-2026-02-12";
             cache_write_cost_per_token: 0,
             usage_ticket,
             model_name: "claude-test".to_string(),
+            recording_limit: crate::routes::api::USAGE_RECORDING_LIMIT,
         }
     }
 

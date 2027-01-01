@@ -37,69 +37,31 @@ pub async fn score(
 
     // Extract and validate encryption headers before body validation so E2EE v4
     // outer envelopes without plaintext text_1/text_2 are validated strictly.
-    let encryption_headers = match crate::routes::common::validate_non_chat_v4_encryption_headers(
-        &headers,
-        app_state.config.min_e2ee_version,
-        Some(app_state.metrics_service.as_ref()),
-    ) {
-        Ok(headers) => headers,
-        Err(err) => return err.into_response(),
-    };
-
-    if encryption_headers.is_e2ee_v4() {
-        if let Err(err) = crate::routes::common::reject_auto_redact_for_v4(&headers) {
-            return err.into_response();
+    let encryption_headers =
+        match check_encryption_envelope(&app_state, &headers, &body_hash.body_bytes) {
+            Ok(headers) => headers,
+            Err(response) => return response,
+        };
+    if !encryption_headers.is_e2ee_v4() {
+        if let Err(error) = request.validate() {
+            return (
+                StatusCode::BAD_REQUEST,
+                ResponseJson(ErrorResponse::new(
+                    error,
+                    "invalid_request_error".to_string(),
+                )),
+            )
+                .into_response();
         }
-        if let Err(err) =
-            crate::routes::common::validate_e2ee_v4_outer_envelope(&body_hash.body_bytes, false)
-        {
-            return err.into_response();
-        }
-    } else if let Err(error) = request.validate() {
-        return (
-            StatusCode::BAD_REQUEST,
-            ResponseJson(ErrorResponse::new(
-                error,
-                "invalid_request_error".to_string(),
-            )),
-        )
-            .into_response();
     }
 
     // Resolve model to get UUID for usage tracking - fail fast if not found
     // Models must be registered in the database to be available for use
-    let model = match app_state
-        .models_service
-        .get_model_by_name(
-            &request.model,
-            ModelCaller::Organization(api_key.organization_id),
-        )
-        .await
+    let model = match find_model(&app_state, api_key.organization_id, &request.model, "score").await
     {
         Ok(model) => model,
-        Err(services::models::ModelsError::NotFound(_)) => {
-            return (
-                StatusCode::NOT_FOUND,
-                ResponseJson(ErrorResponse::new(
-                    format!("Model '{}' not found", request.model),
-                    "not_found_error".to_string(),
-                )),
-            )
-                .into_response();
-        }
-        Err(_) => {
-            tracing::error!("Failed to resolve model for score");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                ResponseJson(ErrorResponse::new(
-                    "Failed to resolve model".to_string(),
-                    "server_error".to_string(),
-                )),
-            )
-                .into_response();
-        }
+        Err(response) => return response,
     };
-    let model_id = model.id;
     if encryption_headers.is_e2ee_v4() {
         if let Err(err) = crate::routes::common::require_attestation_for_v4(
             model.attestation_supported,
@@ -163,7 +125,6 @@ pub async fn score(
                 }
             }
             let organization_id = api_key.organization_id;
-            let workspace_id = api_key.workspace_id;
 
             let token_count = response
                 .usage
@@ -192,25 +153,11 @@ pub async fn score(
                 Err(response) => return response,
             };
 
-            // Parse API key ID to UUID
-            let api_key_id = match billing::billing_api_key_id(&api_key) {
-                Ok(id) => id,
-                Err(response) => return *response,
-            };
-
-            let inference_id = usage_ticket.request_id();
-
             let usage_request = services::usage::ports::RecordUsageServiceRequest {
                 input_tokens: token_count,
-                inference_id: Some(inference_id),
                 stop_reason: Some(services::usage::StopReason::Completed),
                 ..services::usage::ports::RecordUsageServiceRequest::base(
-                    services::usage::ports::BillingIdentity {
-                        organization_id,
-                        workspace_id,
-                        api_key_id,
-                        model_id,
-                    },
+                    organization_id,
                     services::usage::ports::InferenceType::Score,
                 )
             };
@@ -250,86 +197,11 @@ pub async fn score(
                 ResponseJson(response).into_response()
             }
         }
-        Err(e) => {
-            if let services::completions::ports::CompletionError::E2eeReplay(msg) = e {
-                tracing::warn!(model = %request.model, "Score E2EE replay rejected");
-                return (
-                    StatusCode::BAD_REQUEST,
-                    ResponseJson(ErrorResponse::with_code(
-                        msg,
-                        "invalid_request_error".to_string(),
-                        "e2ee_replay".to_string(),
-                    )),
-                )
-                    .into_response();
-            }
-            let (status_code, error_type, message) = match e {
-                services::completions::ports::CompletionError::RateLimitExceeded(msg) => {
-                    tracing::warn!("Provider rate limited score");
-                    (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", msg)
-                }
-                services::completions::ports::CompletionError::ProviderError {
-                    status_code,
-                    message,
-                } => {
-                    if let Some(response) = super::chat::ephemeral_recovery_response(
-                        status_code,
-                        &message,
-                        &encryption_headers,
-                    ) {
-                        return response;
-                    }
-
-                    let classified = super::embeddings::classify_rerank_or_score_provider_error(
-                        encryption_headers.is_e2ee_v4(),
-                        status_code,
-                        message.clone(),
-                        "Scoring failed. Please try again later.",
-                    );
-                    if classified.0.is_client_error() {
-                        tracing::warn!(
-                            model = %request.model,
-                            upstream_status = status_code,
-                            error_message_len = message.len(),
-                            "Score rejected by upstream with client error"
-                        );
-                    } else {
-                        tracing::error!(
-                            model = %request.model,
-                            upstream_status = status_code,
-                            error_message_len = message.len(),
-                            "Score provider error"
-                        );
-                    }
-                    classified
-                }
-                services::completions::ports::CompletionError::InvalidModel(msg) => {
-                    tracing::warn!("Score model not found");
-                    (StatusCode::NOT_FOUND, "not_found_error", msg)
-                }
-                services::completions::ports::CompletionError::ServiceOverloaded(_) => {
-                    tracing::warn!("Score service overloaded");
-                    (
-                        crate::routes::common::status_overloaded(),
-                        "service_overloaded",
-                        "All inference backends are overloaded. Please retry with exponential backoff.".to_string(),
-                    )
-                }
-                _ => {
-                    tracing::error!("Unexpected score error");
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "server_error",
-                        "Scoring failed".to_string(),
-                    )
-                }
-            };
-
-            (
-                status_code,
-                ResponseJson(ErrorResponse::new(message, error_type.to_string())),
-            )
-                .into_response()
-        }
+        Err(error) => ranking_error_response(
+            RankingRoute::Score,
+            error,
+            &request.model,
+            &encryption_headers,
+        ),
     }
 }

@@ -3,18 +3,16 @@ use super::*;
 
 pub(super) struct PrivacyIdentity {
     pub response_id: Option<String>,
-    pub inference_id: Uuid,
-    /// The admitted request's usage; `inference_id` is its request id.
+    /// The admitted request's usage.
     pub usage: services::usage_sink::UsageTicket,
 }
 
 impl PrivacyIdentity {
     /// The identity of a response: its usage is recorded against the admitted request
-    /// `usage` belongs to, under the request id.
+    /// `usage` belongs to.
     pub fn from_response(bytes: &[u8], usage: services::usage_sink::UsageTicket) -> Self {
         Self {
             response_id: upstream_response_id(bytes),
-            inference_id: usage.request_id(),
             usage,
         }
     }
@@ -47,7 +45,6 @@ pub(super) struct PrivacyResponse {
 pub(super) async fn finalize(
     state: AppState,
     api_key: AuthenticatedApiKey,
-    model_id: Uuid,
     model_name: String,
     endpoint: PrivacyEndpoint,
     tokens: i64,
@@ -63,7 +60,6 @@ pub(super) async fn finalize(
             if let Err(response) = settle_privacy_usage(
                 &state,
                 &api_key,
-                model_id,
                 &model_name,
                 endpoint,
                 tokens,

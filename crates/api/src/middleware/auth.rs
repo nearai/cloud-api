@@ -76,7 +76,7 @@ pub struct AuthenticatedApiKey {
     pub gateway_profile: Option<services::attestation::GatewayProfile>,
     pub organization_id: uuid::Uuid,
     pub workspace_id: uuid::Uuid,
-    pub api_key_id: String,
+    pub api_key_id: uuid::Uuid,
     /// The user who created the key.
     pub created_by_user_id: services::UserId,
     /// Operator-controlled scheduler priority of the organization.

@@ -391,12 +391,14 @@ pub async fn image_generations(
     request_body(content = ImageEditRequestSchema, content_type = "multipart/form-data"),
     responses(
         (status = 200, description = "Image edited successfully", body = ImageGenerationResponse),
-        (status = 400, description = "Invalid request parameters", body = ErrorResponse),
+        (status = 400, description = "Invalid request parameters (error.type: invalid_request_error)", body = ErrorResponse),
         (status = 401, description = "Invalid or missing API key", body = ErrorResponse),
-        (status = 404, description = "Model not found", body = ErrorResponse),
+        (status = 404, description = "Model not found (error.type: not_found_error)", body = ErrorResponse),
         (status = 413, description = "Payload too large", body = ErrorResponse),
-        (status = 500, description = "Server error", body = ErrorResponse),
-        (status = 429, description = "Rate limited or overloaded — retry with backoff. Check error.type: rate_limit_exceeded or service_overloaded.", body = ErrorResponse)
+        (status = 422, description = "The provider could not process the request (error.type: invalid_request_error)", body = ErrorResponse),
+        (status = 429, description = "Rate limited or overloaded — retry with backoff. Check error.type: rate_limit_exceeded, rate_limit_error or service_overloaded.", body = ErrorResponse),
+        (status = 500, description = "Server error (error.type: server_error)", body = ErrorResponse),
+        (status = 504, description = "The provider did not answer in time (error.type: server_error)", body = ErrorResponse)
     ),
     security(
         ("api_key" = [])
@@ -753,39 +755,50 @@ pub async fn image_edits(
         }
         Err(e) => {
             // Map error to appropriate status code and sanitized message
-            let (status_code, message) = match &e {
+            let (status_code, error_type, message) = match &e {
                 inference_providers::ImageEditError::EditError(msg) => {
                     // Check if it's a model not found error
                     if msg.contains("not found") || msg.contains("does not exist") {
-                        (StatusCode::NOT_FOUND, "Model not found".to_string())
+                        (
+                            StatusCode::NOT_FOUND,
+                            "not_found_error",
+                            "Model not found".to_string(),
+                        )
                     } else {
                         tracing::warn!("Image edit error: service unavailable");
                         (
                             StatusCode::INTERNAL_SERVER_ERROR,
+                            "server_error",
                             "Image edit failed".to_string(),
                         )
                     }
                 }
-                inference_providers::ImageEditError::HttpError { status_code, .. } => {
-                    // Map HTTP status codes appropriately
-                    let code = StatusCode::from_u16(*status_code)
-                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-                    let msg = match code {
-                        StatusCode::NOT_FOUND => "Model not found".to_string(),
-                        StatusCode::BAD_REQUEST => "Invalid request".to_string(),
-                        StatusCode::TOO_MANY_REQUESTS => "Rate limit exceeded".to_string(),
-                        _ => {
-                            tracing::warn!(http_status = *status_code, "Image edit HTTP error");
-                            "Image edit failed".to_string()
-                        }
-                    };
-                    (code, msg)
+                inference_providers::ImageEditError::HttpError {
+                    status_code,
+                    message,
+                } => {
+                    if !matches!(*status_code, 400 | 404 | 429) {
+                        tracing::warn!(http_status = *status_code, "Image edit HTTP error");
+                    }
+                    super::embeddings::classify_provider_error_with(
+                        *status_code,
+                        message.clone(),
+                        "Image edit failed",
+                    )
+                }
+                inference_providers::ImageEditError::Timeout => {
+                    tracing::warn!(http_status = 504, "Image edit HTTP error");
+                    (
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "server_error",
+                        "Image edit failed".to_string(),
+                    )
                 }
             };
 
             (
                 status_code,
-                ResponseJson(ErrorResponse::new(message, "server_error".to_string())),
+                ResponseJson(ErrorResponse::new(message, error_type.to_string())),
             )
                 .into_response()
         }

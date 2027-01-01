@@ -538,6 +538,85 @@ async fn a_response_without_billable_units_is_a_502() {
     }
 }
 
+/// A failed image edit answers by the provider's status: a client error keeps it, with the
+/// provider's own message scrubbed; a rate limit or server error is retried; a credential
+/// or server error is a generic 500. An edit that succeeds on a later try is billed once.
+#[tokio::test]
+async fn a_failed_image_edit_answers_by_the_providers_status() {
+    use inference_providers::ImageEditError;
+
+    let stack = stack().await;
+    let (key, _) = stack.tenant("editerrors").await;
+    stack
+        .pool
+        .set_retry_initial_delay(std::time::Duration::from_millis(1));
+    let error = |status_code| ImageEditError::HttpError {
+        status_code,
+        message: json!({"error": {"message": "size unsupported, see http://10.0.0.1:8000/x"}})
+            .to_string(),
+    };
+    let tries = || {
+        stack
+            .provider
+            .tracing_calls()
+            .iter()
+            .filter(|call| call.operation == "image_edit")
+            .count()
+    };
+    let upstream =
+        format!("Provider failed for model '{IMAGE}': size unsupported, see [URL_REDACTED]");
+    let failed = "Image edit failed";
+
+    for (sent, status, error_type, message, expected_tries) in [
+        (400, 400, "invalid_request_error", upstream.as_str(), 1),
+        (413, 413, "invalid_request_error", upstream.as_str(), 1),
+        (422, 422, "invalid_request_error", upstream.as_str(), 1),
+        (404, 404, "not_found_error", upstream.as_str(), 1),
+        (429, 429, "rate_limit_error", upstream.as_str(), 4),
+        (503, 500, "server_error", failed, 4),
+        (401, 500, "server_error", failed, 1),
+    ] {
+        stack
+            .provider
+            .set_image_edit_errors(vec![error(sent); 8])
+            .await;
+        let before = tries();
+        let response = ImageEdit.send(&stack, &key).await;
+        assert_eq!(
+            response.status_code(),
+            status,
+            "{sent}: {}",
+            response.text()
+        );
+        let body: Value = response.json();
+        assert_eq!(body["error"]["type"], error_type, "{sent}");
+        assert_eq!(body["error"]["message"], message, "{sent}");
+        assert_eq!(tries() - before, expected_tries, "{sent}");
+    }
+
+    for sent in [429, 503] {
+        stack
+            .provider
+            .set_image_edit_errors(vec![error(sent)])
+            .await;
+        let before = tries();
+        let response = ImageEdit.send(&stack, &key).await;
+        assert_eq!(response.status_code(), 200, "{sent}: {}", response.text());
+        assert_eq!(tries() - before, 2, "{sent}");
+    }
+
+    // Seven failed requests and two served ones, each with one final.
+    let records = stack.published_exactly(9).await;
+    let billed: Vec<_> = records
+        .iter()
+        .filter(|record| record["payload"]["status"] == "ok")
+        .collect();
+    assert_eq!(billed.len(), 2);
+    for record in billed {
+        assert_eq!(qty(record, "images"), Some(1), "{record}");
+    }
+}
+
 /// The companion key of a request's auto-redact classify pass (spec v1.5.4 producer
 /// pricing): `UUIDv5(NS_COMPANION, lower(request_id) ":auto_redact_classify")`.
 fn classify_companion_id(request_id: &str) -> String {

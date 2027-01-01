@@ -293,6 +293,13 @@ async fn a_held_attempt_of_every_other_route_ends_at_the_candidates_timeout() {
             "{name}: {}",
             response.text()
         );
+        if name == "image edit" {
+            assert_eq!(
+                response.json::<Value>()["error"],
+                json!({"message": "Image edit failed", "type": "server_error",
+                    "param": null, "code": null})
+            );
+        }
     }
 }
 

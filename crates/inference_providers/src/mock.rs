@@ -723,6 +723,8 @@ struct MockConfig {
     /// When set, all rerank calls return this error instead of generating a response
     rerank_error_override: Option<RerankError>,
     omit_audio_duration: bool,
+    /// Errors the next image edit calls return, one per call; then they succeed.
+    image_edit_errors: std::collections::VecDeque<ImageEditError>,
     /// When set, privacy classify calls return this instead of running the
     /// built-in shape-based detector.
     privacy_classify_override: Option<PrivacyClassifyOverride>,
@@ -1142,6 +1144,7 @@ impl MockProvider {
                 stream_error_override: None,
                 embedding_error_override: None,
                 rerank_error_override: None,
+                image_edit_errors: Default::default(),
                 omit_audio_duration: false,
                 privacy_classify_override: None,
                 report_zero_usage: false,
@@ -1189,6 +1192,7 @@ impl MockProvider {
                 stream_error_override: None,
                 embedding_error_override: None,
                 rerank_error_override: None,
+                image_edit_errors: Default::default(),
                 omit_audio_duration: false,
                 privacy_classify_override: None,
                 report_zero_usage: false,
@@ -1234,6 +1238,7 @@ impl MockProvider {
                 stream_error_override: None,
                 embedding_error_override: None,
                 rerank_error_override: None,
+                image_edit_errors: Default::default(),
                 omit_audio_duration: false,
                 privacy_classify_override: None,
                 report_zero_usage: false,
@@ -1459,6 +1464,11 @@ impl MockProvider {
     pub async fn set_rerank_error_override(&self, error: Option<RerankError>) {
         let mut config = self.config.lock().await;
         config.rerank_error_override = error;
+    }
+
+    /// Fail the next image edit calls with `errors`, one per call.
+    pub async fn set_image_edit_errors(&self, errors: Vec<ImageEditError>) {
+        self.config.lock().await.image_edit_errors = errors.into();
     }
 
     /// Model providers whose JSON format has text but no duration receipt.
@@ -2017,6 +2027,9 @@ impl crate::InferenceProvider for MockProvider {
     ) -> Result<ImageEditResponseWithBytes, ImageEditError> {
         self.record_tracing("image_edit");
         self.pass_operation_gate().await;
+        if let Some(error) = self.config.lock().await.image_edit_errors.pop_front() {
+            return Err(error);
+        }
         // Check for invalid model
         if !self.is_valid_model(&params.model) {
             return Err(ImageEditError::EditError(format!(

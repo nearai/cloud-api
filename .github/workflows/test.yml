@@ -220,6 +220,12 @@ jobs:
           persist-credentials: false
       - name: Test synthetic rollout verification
         run: python3 -B -m unittest discover -s scripts/tests -v
+      - name: Reference check
+        run: |
+          python3 scripts/check_references.py --self-test
+          python3 scripts/check_references.py
+      - name: Doc size check
+        run: bash scripts/check-docs.sh
 
   # Aggregates all test jobs into a single required status check. The branch
   # ruleset requires "Test Suite", so this job MUST always run and always report

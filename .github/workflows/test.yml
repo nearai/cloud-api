@@ -128,6 +128,10 @@ jobs:
     - name: Run cargo clippy
       run: cargo clippy --all-targets --all-features -- -D warnings
 
+    # Clippy above turns every feature on. This is the build that ships: no test features.
+    - name: Check default features
+      run: cargo check --workspace
+
     - name: Dependency guards
       run: bash scripts/check_dep_guards.sh
 

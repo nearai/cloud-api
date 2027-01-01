@@ -7,10 +7,22 @@ updates:
       default-days: 7
     schedule:
       interval: "weekly"
+    # One weekly PR for updates that should not break the build. A major version, and the crates
+    # below whose 0.x releases often break, get their own PR, so they cannot hold back the rest.
+    # Security updates are never grouped.
     groups:
       rust-dependencies:
+        applies-to: version-updates
         patterns:
           - "*"
+        exclude-patterns:
+          - "bhttp"
+          - "jsonschema"
+          - "ohttp"
+          - "sigstore-verify"
+        update-types:
+          - "minor"
+          - "patch"
     commit-message:
       prefix: "deps"
 
@@ -23,6 +35,7 @@ updates:
       interval: "weekly"
     groups:
       github-actions:
+        applies-to: version-updates
         patterns:
           - "*"
     commit-message:

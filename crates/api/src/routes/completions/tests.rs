@@ -35,7 +35,7 @@ fn chat_token_limits_are_normalized_before_dispatch() {
         let service = convert_chat_request_to_service(
             &request,
             Uuid::nil(),
-            Uuid::nil().to_string(),
+            Uuid::nil(),
             Uuid::nil(),
             Uuid::nil(),
             0,
@@ -1259,6 +1259,78 @@ fn test_classify_rerank_or_score_provider_error_preserves_pre_v4_contract() {
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert_eq!(error_type, "server_error");
     assert_eq!(message, "Scoring failed. Please try again later.");
+
+    // The status and error type of each service error, as the two routes answer it.
+    use services::completions::ports::CompletionError;
+    let plain = crate::routes::common::validate_encryption_headers(&header::HeaderMap::new())
+        .expect("no encryption headers");
+    let overloaded =
+        "All inference backends are overloaded. Please retry with exponential backoff.";
+    for (route, provider_message, fallback) in [
+        (
+            RankingRoute::Rerank,
+            "Reranking failed. Please try again later.",
+            "Reranking failed",
+        ),
+        (
+            RankingRoute::Score,
+            "Scoring failed. Please try again later.",
+            "Scoring failed",
+        ),
+    ] {
+        let rows = [
+            (
+                CompletionError::E2eeReplay("replayed".into()),
+                400,
+                "invalid_request_error",
+                "replayed",
+            ),
+            (
+                CompletionError::RateLimitExceeded("slow down".into()),
+                429,
+                "rate_limit_error",
+                "slow down",
+            ),
+            (
+                CompletionError::ProviderError {
+                    status_code: 503,
+                    message: "detail".into(),
+                },
+                503,
+                "server_error",
+                provider_message,
+            ),
+            (
+                CompletionError::InvalidModel("no such model".into()),
+                404,
+                "not_found_error",
+                "no such model",
+            ),
+            (
+                CompletionError::ServiceOverloaded("busy".into()),
+                429,
+                "service_overloaded",
+                overloaded,
+            ),
+            (
+                CompletionError::InternalError("boom".into()),
+                500,
+                "server_error",
+                fallback,
+            ),
+        ];
+        for (error, status, kind, message) in rows {
+            let response = ranking_error_response(route, error, "m", &plain);
+            assert_eq!(response.status(), status, "{message}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX);
+            let body: serde_json::Value = serde_json::from_slice(
+                &futures::executor::block_on(body).expect("an in-memory body"),
+            )
+            .expect("a JSON error");
+            assert_eq!(body["error"]["type"], kind, "{message}");
+            assert_eq!(body["error"]["message"], message);
+        }
+    }
 }
 
 #[test]
@@ -1568,7 +1640,7 @@ fn convert_forwards_penalties_into_extra() {
         &req,
         "p".to_string(),
         Uuid::nil(),
-        "key".to_string(),
+        Uuid::nil(),
         Uuid::nil(),
         Uuid::nil(),
         0,
@@ -1769,7 +1841,7 @@ fn text_completions_conversion_strips_internal_encryption_markers() {
         &req,
         "hello".to_string(),
         Uuid::new_v4(),
-        Uuid::new_v4().to_string(),
+        Uuid::new_v4(),
         Uuid::new_v4(),
         Uuid::new_v4(),
         0,

@@ -96,7 +96,7 @@ async fn the_identity_answer_becomes_the_request_identity_and_settings() {
     let granted = admission.identify("sk-a").await.unwrap();
     assert_eq!(granted.organization_id.to_string(), ORG);
     assert_eq!(granted.workspace_id.to_string(), WORKSPACE);
-    assert_eq!(granted.api_key_id, KEY);
+    assert_eq!(granted.api_key_id.to_string(), KEY);
     assert_eq!(
         granted.created_by_user_id.0,
         Uuid::from_u128(0x44444444_4444_4444_8444_444444444444)
@@ -452,7 +452,7 @@ fn allowed(candidates: usize) -> AdmitAllowed {
 fn an_admitted_key_context_comes_from_the_answer_alone() {
     let one = authenticated_from_admit(&allowed(1));
     assert_eq!(one.organization_id.to_string(), ORG);
-    assert_eq!(one.api_key_id, KEY);
+    assert_eq!(one.api_key_id.to_string(), KEY);
     assert_eq!(one.workspace_id.to_string(), WORKSPACE);
     assert_eq!(one.created_by_user_id.0, Uuid::from_u128(4));
     assert_eq!(one.request_priority, -2);

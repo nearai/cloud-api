@@ -1181,7 +1181,7 @@ async fn create_legacy_response(
             .create_response_stream_with_billing(
                 request,
                 api_key.created_by_user_id.clone(),
-                api_key.api_key_id.clone(),
+                api_key.api_key_id,
                 correlation.request_id,
                 api_key.organization_id,
                 api_key.workspace_id,
@@ -1249,7 +1249,7 @@ async fn create_legacy_response(
             .create_response_stream_with_billing(
                 request,
                 api_key.created_by_user_id.clone(),
-                api_key.api_key_id.clone(),
+                api_key.api_key_id,
                 correlation.request_id,
                 api_key.organization_id,
                 api_key.workspace_id,

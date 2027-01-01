@@ -95,7 +95,7 @@ pub(super) async fn respond(
     let mut completion = convert_chat_request_to_service(
         &request,
         key.created_by_user_id.0,
-        key.api_key_id.clone(),
+        key.api_key_id,
         key.organization_id,
         key.workspace_id,
         key.request_priority,

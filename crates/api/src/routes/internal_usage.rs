@@ -247,12 +247,10 @@ pub async fn record_usage_internal(
         }
         None => report,
     };
-    let identity = services::usage::BillingIdentity {
+    let identity = services::usage_sink::ReportIdentity {
         organization_id,
         workspace_id,
         api_key_id,
-        // The ledger prices by the model name the record carries.
-        model_id: Uuid::nil(),
     };
     match services::usage_sink::publish_report(
         identity,

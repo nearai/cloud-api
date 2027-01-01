@@ -381,7 +381,7 @@ where
 
         let usage_ticket = self.usage_ticket.clone();
         let model_name = self.model_name.clone();
-        // The id the usage is recorded under: the request's.
+        // The id the usage is recorded under, for the logs.
         let inference_id = usage_ticket.request_id();
 
         // Create span with full context for async task
@@ -498,19 +498,10 @@ where
                         provider_service_tier,
                         ttft_ms,
                         avg_itl_ms,
-                        inference_id: Some(inference_id),
                         provider_request_id: chat_id,
                         stop_reason,
                         provider_attribution,
-                        ..RecordUsageServiceRequest::base(
-                            crate::usage::BillingIdentity {
-                                organization_id,
-                                workspace_id,
-                                api_key_id,
-                                model_id,
-                            },
-                            inference_type,
-                        )
+                        ..RecordUsageServiceRequest::base(organization_id, inference_type)
                     };
                     let timeout_ticket = usage_ticket.clone();
                     let usage_write = spawn_usage_write(

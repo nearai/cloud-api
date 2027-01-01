@@ -1,11 +1,11 @@
 use super::discovery::{
     apply_pin_update, collect_probe_results, probe_plan, record_backend_key_divergence,
-    tee_identity, BackendProbe, ChannelBinding, DiscoveryOutcome, PinUpdate, PoolBackendVerifier,
-    ALGOS, PINNED_PROBE_TIMEOUT, PROBE_CONCURRENCY,
+    tee_identity, BackendProbe, DiscoveryOutcome, PinUpdate, ALGOS, PROBE_CONCURRENCY,
 };
 use super::failover::BudgetOperation;
 use super::failover::TTFT_WARMUP_SAMPLES;
 use super::provider_attribution::ServedProviderResult;
+use super::verifier::{ChannelBinding, PoolBackendVerifier, PINNED_PROBE_TIMEOUT};
 use super::*;
 use crate::common::encryption_headers;
 use inference_providers::nearai;

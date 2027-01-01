@@ -5,8 +5,9 @@
 //! service's `estimate_input_tokens` reuses the raw estimate (without the
 //! routing safety factor) for billing and hints.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
+use super::{ChatRoutingHints, InferenceProviderPool, InferenceProviderTrait};
 use inference_providers::{ChatCompletionParams, RoutingContext};
 
 /// The `extra` key of tool definitions that typed parsing left untouched.
@@ -206,6 +207,93 @@ pub(crate) fn routing_context(params: &ChatCompletionParams) -> RoutingContext {
     RoutingContext {
         prompt_tokens: Some(requirement(&estimate_input(params))),
         ..params.routing.clone()
+    }
+}
+
+impl InferenceProviderPool {
+    /// Set `hints.estimated_tokens` to the prompt estimate the routing sort
+    /// compares against provider capacities:
+    /// `ceil(countable_input × factor) + media/template overhead`. Input
+    /// only: `max_tokens` is never counted, and no tokenizer is called.
+    ///
+    /// Runs ONLY for models whose providers declare ≥2 distinct context
+    /// capacities (a third-party fallback with its own window) — for every other
+    /// model this is a no-op and the hint keeps its original (PR #838)
+    /// semantics, so their routing is unchanged. The estimate is computed
+    /// here, from the full request (text + tools + media + template
+    /// overhead), NOT taken from the service-side hint — keeping the richer
+    /// accounting scoped to models with differing windows only.
+    pub(super) async fn refine_context_requirement(
+        &self,
+        model_id: &str,
+        params: &ChatCompletionParams,
+        hints: &mut ChatRoutingHints,
+    ) {
+        let Some(caps) = self.declared_capacities(model_id).await else {
+            return;
+        };
+
+        let distinct: std::collections::BTreeSet<u32> =
+            caps.iter().filter_map(|(_, c)| *c).collect();
+        if distinct.len() < 2 {
+            // Single-capacity (or undeclared) model: no tier decision to make;
+            // leave the hint untouched so existing routing is unchanged.
+            return;
+        }
+
+        let estimate = estimate_input(params);
+        let required = requirement(&estimate).min(u32::MAX as u64) as u32;
+        hints.estimated_tokens = Some(required);
+
+        // Numbers only — never content (see CLAUDE.md logging rules).
+        tracing::debug!(
+            model_id = %model_id,
+            required_tokens = required,
+            "Refined context requirement"
+        );
+    }
+
+    /// Each of `model_id`'s providers with its declared context capacity
+    /// (`None` when undeclared), or `None` for an unknown model.
+    async fn declared_capacities(
+        &self,
+        model_id: &str,
+    ) -> Option<Vec<(Arc<InferenceProviderTrait>, Option<u32>)>> {
+        let providers = self
+            .provider_mappings
+            .read()
+            .await
+            .model_to_providers
+            .get(model_id)?
+            .clone();
+        let states = self
+            .provider_load_state
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        Some(
+            providers
+                .into_iter()
+                .map(|p| {
+                    let ptr = Arc::as_ptr(&p) as *const () as usize;
+                    let cap = states.get(&ptr).and_then(|s| s.max_context_tokens);
+                    (p, cap)
+                })
+                .collect(),
+        )
+    }
+
+    /// Refine `hints` for the capacity sort and set `params.routing`'s size
+    /// from the same formula, for every model: it gates TTFT learning.
+    /// Both chat paths call this.
+    pub(super) async fn apply_context_routing(
+        &self,
+        model_id: &str,
+        params: &mut ChatCompletionParams,
+        hints: &mut ChatRoutingHints,
+    ) {
+        self.refine_context_requirement(model_id, params, hints)
+            .await;
+        params.routing = routing_context(params);
     }
 }
 
